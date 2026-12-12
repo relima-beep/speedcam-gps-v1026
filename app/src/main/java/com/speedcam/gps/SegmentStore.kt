@@ -1,0 +1,132 @@
+package com.speedcam.gps
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Index över filer appen själv spelat in. Loop-radering rör bara filer som
+ * finns i indexet, aldrig låsta filer och aldrig skyddade URI:er.
+ */
+class SegmentStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("segment_index", Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun records(): List<SegmentRecord> {
+        val raw = prefs.getString(KEY, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            buildList {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val uri = item.optString("uri")
+                    if (uri.isEmpty()) continue
+                    add(
+                        SegmentRecord(
+                            uri = uri,
+                            sizeBytes = item.optLong("size", 0L),
+                            createdAtMs = item.optLong("created", 0L),
+                            locked = item.optBoolean("locked", false),
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    private fun save(records: List<SegmentRecord>) {
+        val array = JSONArray()
+        records.forEach { record ->
+            array.put(
+                JSONObject()
+                    .put("uri", record.uri)
+                    .put("size", record.sizeBytes)
+                    .put("created", record.createdAtMs)
+                    .put("locked", record.locked)
+            )
+        }
+        prefs.edit().putString(KEY, array.toString()).apply()
+    }
+
+    /** Registrerar en inspelad fil. Storleken läses från MediaStore om den inte anges. */
+    @Synchronized
+    fun register(uri: Uri, locked: Boolean = false, sizeBytes: Long? = null) {
+        if (uri == Uri.EMPTY) return
+        val size = sizeBytes ?: querySize(uri)
+        val existing = records()
+        val previous = existing.firstOrNull { it.uri == uri.toString() }
+        val updated = existing.filterNot { it.uri == uri.toString() } + SegmentRecord(
+            uri = uri.toString(),
+            sizeBytes = if (size > 0L) size else previous?.sizeBytes ?: 0L,
+            createdAtMs = previous?.createdAtMs ?: System.currentTimeMillis(),
+            locked = locked || (previous?.locked == true),
+        )
+        save(updated)
+    }
+
+    @Synchronized
+    fun lock(uri: Uri?) {
+        if (uri == null || uri == Uri.EMPTY) return
+        val all = records()
+        if (all.none { it.uri == uri.toString() }) {
+            // Filen hann inte registreras (t.ex. export pågår): registrera låst direkt.
+            register(uri, locked = true)
+            return
+        }
+        save(all.map { if (it.uri == uri.toString()) it.copy(locked = true) else it })
+    }
+
+    @Synchronized
+    fun remove(uri: Uri) {
+        save(records().filterNot { it.uri == uri.toString() })
+    }
+
+    /**
+     * Raderar äldsta olåsta registrerade filer tills totalen ryms inom gränsen.
+     * Returnerar antal raderade filer.
+     */
+    @Synchronized
+    fun enforceLoop(limitBytes: Long, protectedUris: Set<String> = emptySet()): Int {
+        if (limitBytes <= 0L) return 0
+        // Uppdatera storlekar för filer vars storlek var okänd vid registrering.
+        var all = records().map { record ->
+            if (record.sizeBytes > 0L) record
+            else record.copy(sizeBytes = querySize(Uri.parse(record.uri)))
+        }
+        val toDelete = LoopLogic.selectForDeletion(all, limitBytes, protectedUris)
+        if (toDelete.isEmpty()) {
+            save(all)
+            return 0
+        }
+        var deleted = 0
+        val deletedUris = mutableSetOf<String>()
+        for (record in toDelete) {
+            val removed = runCatching {
+                appContext.contentResolver.delete(Uri.parse(record.uri), null, null) > 0
+            }.getOrDefault(false)
+            // Även om filen redan är borta tas den ur indexet.
+            deletedUris += record.uri
+            if (removed) deleted++
+        }
+        all = all.filterNot { it.uri in deletedUris }
+        save(all)
+        return deleted
+    }
+
+    private fun querySize(uri: Uri): Long = runCatching {
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else 0L
+            } else 0L
+        } ?: 0L
+    }.getOrDefault(0L)
+
+    private companion object {
+        const val KEY = "records_v1"
+    }
+}
