@@ -1,0 +1,34 @@
+package com.speedcam.gps
+
+/** Pure GPS/HUD decisions kept separate from Android views so they can be unit-tested. */
+object GpsStatusLogic {
+    enum class State { SEARCHING, STALE, NO_SPEED, LIVE }
+
+    const val STALE_AFTER_MS = 5_000L
+
+    fun state(lastLocationElapsedMs: Long, nowElapsedMs: Long, hasSpeed: Boolean): State {
+        if (lastLocationElapsedMs <= 0L) return State.SEARCHING
+        if (nowElapsedMs - lastLocationElapsedMs > STALE_AFTER_MS) return State.STALE
+        return if (hasSpeed) State.LIVE else State.NO_SPEED
+    }
+}
+
+object HudSampleLookup {
+    /** Returns the latest sample at or before [timeMs], or null if there are no samples. */
+    fun sampleAt(samples: List<SpeedCamHudSample>, timeMs: Long): SpeedCamHudSample? {
+        if (samples.isEmpty()) return null
+        var low = 0
+        var high = samples.lastIndex
+        var result = 0
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (samples[mid].elapsedMs <= timeMs) {
+                result = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return samples[result]
+    }
+}
