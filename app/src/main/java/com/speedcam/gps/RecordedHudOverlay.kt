@@ -46,6 +46,21 @@ class RecordedHudOverlay(
         typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
     }
     private val mapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val routePanelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1A1E26.toInt() }
+    private val fullRoutePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x66FFFFFF
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val traveledRoutePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF4FC3F7.toInt()
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val positionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFF5252.toInt() }
+    private val positionRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
 
     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings = settings
 
@@ -68,12 +83,7 @@ class RecordedHudOverlay(
 
         val mapSize = min(panelHeight - inset * 2f, panelWidth * 0.25f)
         val mapRect = RectF(left + inset, top + inset, left + inset + mapSize, top + inset + mapSize)
-        roadMap?.takeUnless { it.isRecycled }?.let {
-            canvas.drawBitmap(it, null, mapRect, mapPaint)
-        } ?: run {
-            fallbackPaint.textSize = max(10f, shortSide * 0.035f)
-            canvas.drawText("GPS", mapRect.centerX(), mapRect.centerY() + fallbackPaint.textSize * 0.35f, fallbackPaint)
-        }
+        drawRoute(canvas, mapRect, presentationTimeUs / 1000L, shortSide)
 
         val textLeft = mapRect.right + inset * 0.65f
         val availableWidth = right - textLeft - inset
@@ -93,6 +103,49 @@ class RecordedHudOverlay(
         canvas.drawText(speed, textLeft, top + panelHeight * 0.43f, textPaint)
         canvas.drawText(coordinates, textLeft, top + panelHeight * 0.68f, secondaryPaint)
         canvas.drawText(gForce, textLeft, top + panelHeight * 0.87f, secondaryPaint)
+    }
+
+    /**
+     * Ritar rutten från GPS-samplena: hela rutten svagt, den körda delen fram
+     * till bildrutans tid starkt, med aktuell position markerad. Ersätter den
+     * gamla stillbilden av minikartan så kartan följer körningen.
+     */
+    private fun drawRoute(canvas: Canvas, rect: RectF, timeMs: Long, shortSide: Float) {
+        val radius = rect.height() * 0.10f
+        canvas.drawRoundRect(rect, radius, radius, routePanelPaint)
+        val padding = max(4f, rect.width() * 0.10f)
+        val route = RouteProjection.project(samples, timeMs, rect.width(), rect.height(), padding)
+        if (route.points.isEmpty()) {
+            fallbackPaint.textSize = max(10f, shortSide * 0.035f)
+            canvas.drawText("GPS", rect.centerX(), rect.centerY() + fallbackPaint.textSize * 0.35f, fallbackPaint)
+            return
+        }
+        canvas.save()
+        canvas.clipRect(rect)
+        canvas.translate(rect.left, rect.top)
+        val lineWidth = max(2f, rect.width() * 0.035f)
+        if (route.points.size >= 2) {
+            fullRoutePaint.strokeWidth = lineWidth
+            val fullPath = android.graphics.Path()
+            route.points.forEachIndexed { index, point ->
+                if (index == 0) fullPath.moveTo(point.x, point.y) else fullPath.lineTo(point.x, point.y)
+            }
+            canvas.drawPath(fullPath, fullRoutePaint)
+            if (route.currentIndex >= 1) {
+                traveledRoutePaint.strokeWidth = lineWidth * 1.25f
+                val traveledPath = android.graphics.Path()
+                for (index in 0..route.currentIndex) {
+                    val point = route.points[index]
+                    if (index == 0) traveledPath.moveTo(point.x, point.y) else traveledPath.lineTo(point.x, point.y)
+                }
+                canvas.drawPath(traveledPath, traveledRoutePaint)
+            }
+        }
+        val current = route.points[route.currentIndex.coerceIn(0, route.points.lastIndex)]
+        val dotRadius = max(3f, rect.width() * 0.045f)
+        canvas.drawCircle(current.x, current.y, dotRadius * 1.5f, positionRingPaint)
+        canvas.drawCircle(current.x, current.y, dotRadius, positionPaint)
+        canvas.restore()
     }
 
     private fun fitText(paint: Paint, text: String, maxWidth: Float, minimumSize: Float) {
