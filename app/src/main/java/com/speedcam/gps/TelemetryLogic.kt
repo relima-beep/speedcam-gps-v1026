@@ -8,13 +8,15 @@ object GpsStatusLogic {
 
     fun state(lastLocationElapsedMs: Long, nowElapsedMs: Long, hasSpeed: Boolean): State {
         if (lastLocationElapsedMs <= 0L) return State.SEARCHING
-        if (nowElapsedMs - lastLocationElapsedMs > STALE_AFTER_MS) return State.STALE
+        val age = nowElapsedMs - lastLocationElapsedMs
+        if (age < 0L || age > STALE_AFTER_MS) return State.STALE
         return if (hasSpeed) State.LIVE else State.NO_SPEED
     }
 }
 
 object HudSampleLookup {
-    /** Returns the latest sample at or before [timeMs], or null if there are no samples. */
+    /** Senaste sample vid eller före [timeMs]; före första samplet returneras det första
+     *  (HUD:n visar då första kända position i stället för tomt). Null bara vid tom lista. */
     fun sampleAt(samples: List<SpeedCamHudSample>, timeMs: Long): SpeedCamHudSample? {
         if (samples.isEmpty()) return null
         var low = 0
