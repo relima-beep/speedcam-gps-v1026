@@ -12,14 +12,6 @@ import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
-data class SpeedCamHudSample(
-    val elapsedMs: Long,
-    val latitude: Double,
-    val longitude: Double,
-    val speedKmh: Double,
-    val gForce: Float,
-)
-
 /** HUD burned into the export, positioned and scaled using the video frame itself. */
 @androidx.media3.common.util.UnstableApi
 class RecordedHudOverlay(
