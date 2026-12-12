@@ -2,7 +2,7 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.27-dashcam** (`versionCode 35`)  
+Aktuell version: **10.28-vakt** (`versionCode 36`)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
@@ -21,6 +21,12 @@ Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för
 - Rörlig rutt i den inbrända HUD-exporten, ritad från GPS-samplena
 - Hastighetsgräns från OpenStreetMap som rund skylt i live-HUD, med varning
   (röd hastighet + ljud) vid mer än 5 km/h över gränsen
+- Bakgrundsinspelning med foreground service och notis, autostart vid
+  körning eller laddning och autostopp efter stillastående (standard av)
+- Parkeringsläge: vaktar med accelerometern och spelar bara in, med
+  låst segment, vid ett ordentligt ryck (standard av)
+- Fartkameravarningar från OpenStreetMap med avstånd i banner vid
+  500 m och 200 m (standard på)
 
 ## Viktigt om export
 
@@ -59,6 +65,20 @@ bara filer appen själv registrerat; låsta incidentsegment raderas aldrig
 automatiskt. Hastighetsgränsen hämtas från OpenStreetMap/Overpass (positionen
 skickas dit vid hämtning) och kan saknas eller vara fel – vägskyltar gäller.
 Se `CHANGELOG-v10.27.md` för detaljer och testchecklista.
+
+## Vaktinställningar (v10.28)
+
+Under **Inställningar → Vakt: autostart, parkering och fartkameror**
+slås autostart vid körning/laddning, parkeringsläge och
+fartkameravarningar av eller på. Autostart och parkeringsläge är av
+som standard. Vakt och bakgrundsinspelning kräver att appen är igång
+och visar en notis (foreground service); stängs appen helt vaktar den
+inte, och Android/batterisparande kan ändå begränsa kamera och GPS i
+bakgrunden på vissa telefoner. Förhandsvisning och dubbelkamera
+kräver i praktiken förgrund. Fartkameror och hastighetsgränser hämtas
+från OpenStreetMap/Overpass (positionen skickas dit vid hämtning) och
+kan saknas eller vara fel. Se `CHANGELOG-v10.28.md` för detaljer,
+behörigheter och testchecklista.
 
 ## Testchecklista för v10.26
 
