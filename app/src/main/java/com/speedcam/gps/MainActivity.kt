@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var lastAccelerationMagnitude = 9.8f
     private var freeFallTimestamp = 0L
     private var lastIncidentTimestamp = 0L
+    private var incidentCandidateTimestamp = 0L
     private var incidentStopAt = 0L
     private var incidentCountdown: Runnable? = null
     private lateinit var recordButton: Button
@@ -973,8 +974,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun startIncidentCountdown() {
         if (recording == null || incidentCountdown != null) return
-        incidentStopAt = SystemClock.elapsedRealtime() + 30_000L
-        Toast.makeText(this, "Kraftigt ryck registrerat – videon avslutas om 30 sekunder", Toast.LENGTH_LONG).show()
+        incidentStopAt = SystemClock.elapsedRealtime() + 10_000L
+        Toast.makeText(this, "Kraftigt ryck registrerat – videon avslutas om 10 sekunder", Toast.LENGTH_LONG).show()
         val tick = object : Runnable {
             override fun run() {
                 if (recording == null) { cancelIncidentCountdown(); return }
@@ -998,11 +999,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val now = SystemClock.elapsedRealtime()
         val magnitude = kotlin.math.sqrt(event.values[0] * event.values[0] + event.values[1] * event.values[1] + event.values[2] * event.values[2])
         if (magnitude < 3.0f) freeFallTimestamp = now
-        val rapidChange = kotlin.math.abs(magnitude - lastAccelerationMagnitude) >= 20f && magnitude >= 18f
-        val impactAfterFall = freeFallTimestamp > 0L && now - freeFallTimestamp in 0L..1800L && magnitude >= 22f
+        val change = kotlin.math.abs(magnitude - lastAccelerationMagnitude)
         lastAccelerationMagnitude = magnitude
-        if ((rapidChange || impactAfterFall) && now - lastIncidentTimestamp > 30_000L) {
+        // Ett ordentligt ryck krävs: cirka 3,5 g med snabb förändring, bekräftat av
+        // ännu ett högt värde inom 250 ms så att en enstaka stöt mot telefonen inte
+        // räcker. En mycket kraftig smäll (cirka 4,6 g) utlöser direkt.
+        val severeImpact = magnitude >= 45f && change >= 30f
+        val strongJerk = magnitude >= 34f && change >= 24f
+        val impactAfterFall = freeFallTimestamp > 0L && now - freeFallTimestamp in 0L..1800L && magnitude >= 38f
+        val candidateAge = now - incidentCandidateTimestamp
+        val confirmed = incidentCandidateTimestamp > 0L && candidateAge in 1L..250L && magnitude >= 28f
+        if (strongJerk || impactAfterFall) {
+            if (incidentCandidateTimestamp == 0L || candidateAge > 250L) incidentCandidateTimestamp = now
+        } else if (candidateAge > 250L) {
+            incidentCandidateTimestamp = 0L
+        }
+        if ((severeImpact || confirmed) && now - lastIncidentTimestamp > 20_000L) {
             lastIncidentTimestamp = now
+            incidentCandidateTimestamp = 0L
             startIncidentCountdown()
         }
     }
