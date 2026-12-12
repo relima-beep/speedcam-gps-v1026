@@ -10,9 +10,9 @@ import org.json.JSONObject
  * Index över filer appen själv spelat in. Loop-radering rör bara filer som
  * finns i indexet, aldrig låsta filer och aldrig skyddade URI:er.
  */
-class SegmentStore(context: Context) {
+class SegmentStore(context: Context, prefsName: String = "segment_index") {
     private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences("segment_index", Context.MODE_PRIVATE)
+    private val prefs = appContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
     @Synchronized
     fun records(): List<SegmentRecord> {
@@ -79,6 +79,10 @@ class SegmentStore(context: Context) {
         }
         save(all.map { if (it.uri == uri.toString()) it.copy(locked = true) else it })
     }
+
+    @Synchronized
+    fun isLocked(uri: Uri): Boolean =
+        records().any { it.uri == uri.toString() && it.locked }
 
     @Synchronized
     fun remove(uri: Uri) {
