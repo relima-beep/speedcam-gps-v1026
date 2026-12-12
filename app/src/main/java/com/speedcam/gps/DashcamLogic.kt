@@ -22,12 +22,18 @@ object LoopLogic {
         protectedUris: Set<String> = emptySet(),
     ): List<SegmentRecord> {
         if (limitBytes <= 0L) return emptyList()
-        var total = records.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        var total = 0L
+        for (record in records) {
+            val size = record.sizeBytes.coerceAtLeast(0L)
+            total = if (Long.MAX_VALUE - total < size) Long.MAX_VALUE else total + size
+        }
         if (total <= limitBytes) return emptyList()
         val result = mutableListOf<SegmentRecord>()
         for (record in records.sortedBy { it.createdAtMs }) {
             if (total <= limitBytes) break
             if (record.locked || record.uri in protectedUris) continue
+            // Nollstorlek frigör inget; välj den inte för radering.
+            if (record.sizeBytes <= 0L) continue
             result += record
             total -= record.sizeBytes.coerceAtLeast(0L)
         }
@@ -39,7 +45,7 @@ object SegmentLogic {
     /** Sant när segmentet pågått minst [segmentMinutes] (0 eller negativt = av). */
     fun isSegmentDue(segmentStartElapsedMs: Long, nowElapsedMs: Long, segmentMinutes: Int): Boolean {
         if (segmentMinutes <= 0) return false
-        return nowElapsedMs - segmentStartElapsedMs >= segmentMinutes * 60_000L
+        return nowElapsedMs - segmentStartElapsedMs >= segmentMinutes.toLong() * 60_000L
     }
 }
 
@@ -67,7 +73,8 @@ object RouteProjection {
             it.latitude.isFinite() && it.longitude.isFinite() &&
                 it.latitude in -90.0..90.0 && it.longitude in -180.0..180.0
         }
-        if (valid.isEmpty() || width <= 0f || height <= 0f) return Route(emptyList(), -1)
+        if (valid.isEmpty() || !width.isFinite() || !height.isFinite() || !padding.isFinite() ||
+            width <= 0f || height <= 0f || padding < 0f) return Route(emptyList(), -1)
         val refLat = valid.first().latitude
         val refLon = valid.first().longitude
         val cosLat = cos(Math.toRadians(refLat)).coerceAtLeast(0.01)
@@ -133,6 +140,9 @@ object SpeedLimitLogic {
             "none", "walk", "signals", "variable", "no", "default" -> return null
         }
         if (value.contains(':')) return null
+        // Negativa värden, intervall ("50-70") och listor ("50;70") är tvetydiga: okänt.
+        if (value.startsWith("-") || value.contains(';')) return null
+        if (Regex("""\d\s*-\s*\d""").containsMatchIn(value)) return null
         val number = Regex("""\d+(?:[.,]\d+)?""").find(value)?.value
             ?.replace(',', '.')?.toDoubleOrNull() ?: return null
         val kmh = if (value.contains("mph")) number * 1.609344 else number
@@ -149,7 +159,7 @@ object SpeedLimitLogic {
     }
 
     fun isOverLimit(speedKmh: Double?, limitKmh: Int?): Boolean {
-        if (speedKmh == null || limitKmh == null || speedKmh.isNaN()) return false
+        if (speedKmh == null || limitKmh == null || !speedKmh.isFinite() || speedKmh < 0.0) return false
         return speedKmh > limitKmh + WARNING_MARGIN_KMH
     }
 
@@ -167,6 +177,6 @@ object SpeedLimitLogic {
     /** En gräns är aktuell bara om den hämtats nyligen och GPS är färsk. */
     fun isLimitFresh(fetchedElapsedMs: Long, nowElapsedMs: Long, gpsFresh: Boolean): Boolean {
         if (!gpsFresh || fetchedElapsedMs <= 0L) return false
-        return nowElapsedMs - fetchedElapsedMs <= LIMIT_MAX_AGE_MS
+        return nowElapsedMs - fetchedElapsedMs in 0..LIMIT_MAX_AGE_MS
     }
 }
