@@ -15,6 +15,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.ViewGroup
@@ -24,8 +26,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -111,6 +111,30 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var incidentCandidateTimestamp = 0L
     private var incidentStopAt = 0L
     private var incidentCountdown: Runnable? = null
+    // Dashcam-session: segment, loop och incidentlås (v10.27).
+    private val segmentStore by lazy { SegmentStore(applicationContext) }
+    private val segmentHandler = Handler(Looper.getMainLooper())
+    private var segmentTimer: Runnable? = null
+    private var sessionActive = false
+    private var segmentIndex = 0
+    private var sessionSegmentMinutes = 3
+    private var sessionLoopLimitBytes = 10L * 1024 * 1024 * 1024
+    private var restartAfterFinalize = false
+    private var currentSegmentLocked = false
+    private var previousSegmentUri: android.net.Uri? = null
+    // Hastighetsgräns med varning (v10.27).
+    private lateinit var speedLimitText: TextView
+    private var currentSpeedLimitKmh: Int? = null
+    private var speedLimitFetchedElapsedMs = 0L
+    private var lastSpeedWarningElapsedMs = 0L
+    private var toneGenerator: ToneGenerator? = null
+    private val speedLimitFetcher by lazy {
+        SpeedLimitFetcher { limit, fetchedAt ->
+            currentSpeedLimitKmh = limit
+            speedLimitFetchedElapsedMs = fetchedAt
+            updateHud()
+        }
+    }
     private lateinit var recordButton: Button
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
@@ -126,6 +150,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val kmh = if (loc.hasSpeed()) (loc.speed * 3.6).coerceAtLeast(0.0) else null
             currentKmh = kmh
             lastLocationElapsedMs = SystemClock.elapsedRealtime()
+            speedLimitFetcher.update(loc.latitude, loc.longitude)
+            maybeWarnSpeed(kmh)
             updateHud()
             if (::miniMap.isInitialized) miniMap.update(loc.latitude, loc.longitude, if (loc.hasBearing()) loc.bearing else null)
             if (recording != null) {
@@ -186,7 +212,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             stateListAnimator = null
             background = rounded(Color.parseColor("#D8323F"), dp(18).toFloat())
             elevation = dp(3).toFloat()
-            setOnClickListener { if (recording == null) startRecording() else stopRecording() }
+            setOnClickListener { if (sessionActive || recording != null) stopRecording() else startRecording() }
         }
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -258,6 +284,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         speedCard.addView(speedSubtitle)
         root.addView(speedCard, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = dp(100)
+        })
+
+        // Hastighetsgräns som rund skylt uppe till vänster; "--" när okänd/gammal.
+        speedLimitText = TextView(this).apply {
+            text = "--"
+            textSize = 19f
+            setTextColor(Color.BLACK)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(Color.WHITE)
+                setStroke(dp(5), Color.parseColor("#D8323F"))
+            }
+            contentDescription = "Hastighetsgräns"
+        }
+        root.addView(speedLimitText, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.TOP or Gravity.START).apply {
+            topMargin = dp(100); leftMargin = dp(16)
         })
 
         pipFrame = FrameLayout(this).apply {
@@ -377,6 +421,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             "Videokvalitet och filstorlek",
             "Digital stabilisering för inspelning",
             "Originalvideo och HUD-export",
+            "Dashcam: segment, loop och hastighetsvarning",
             "Välj kamera och lins",
             "Senaste filmerna",
             "Dela senaste video",
@@ -388,11 +433,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 0 -> showVideoQualitySettings()
                 1 -> RecordingStabilizer.showSettings(this)
                 2 -> showExportSettings()
-                3 -> showCameraLensPicker()
-                4 -> showRecentVideos()
-                5 -> shareLatestVideo()
-                6 -> showLiveSettings()
-                7 -> toggleBlackScreen()
+                3 -> showDashcamSettings()
+                4 -> showCameraLensPicker()
+                5 -> showRecentVideos()
+                6 -> shareLatestVideo()
+                7 -> showLiveSettings()
+                8 -> toggleBlackScreen()
             } }.setNegativeButton("Stäng", null).show()
     }
 
@@ -436,6 +482,79 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .show()
     }
 
+
+    private fun showDashcamSettings() {
+        val prefs = videoPrefs()
+        val segmentChoices = listOf(0, 1, 3, 5)
+        val segmentLabels = arrayOf("Av (en lång film)", "1 minut", "3 minuter", "5 minuter")
+        val loopChoices = listOf(2, 5, 10, 20)
+        val loopLabels = arrayOf("2 GB", "5 GB", "10 GB", "20 GB")
+        val segmentSpinner = android.widget.Spinner(this).apply {
+            adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, segmentLabels)
+            setSelection(segmentChoices.indexOf(prefs.getInt("segment_minutes", 3)).coerceAtLeast(0))
+        }
+        val loopSpinner = android.widget.Spinner(this).apply {
+            adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, loopLabels)
+            setSelection(loopChoices.indexOf(prefs.getInt("loop_limit_gb", 10)).coerceAtLeast(0))
+        }
+        val warningCheck = android.widget.CheckBox(this).apply {
+            text = "Varna vid hastighetsöverträdelse (ljud + färg)"
+            isChecked = prefs.getBoolean("speed_warning", true)
+            textSize = 16f
+        }
+        val note = TextView(this).apply {
+            text = "Segment spelas in i följd utan avbrott i sessionen. När loop-gränsen nås " +
+                "raderas äldsta olåsta segment som appen själv spelat in. Segment vid ett " +
+                "kraftigt ryck låses och raderas aldrig automatiskt. Hastighetsgränsen " +
+                "hämtas från OpenStreetMap och kan saknas eller vara fel på vissa vägar."
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(TextView(this@MainActivity).apply { text = "Segmentlängd" })
+            addView(segmentSpinner)
+            addView(TextView(this@MainActivity).apply { text = "Loop-gräns för inspelningar" })
+            addView(loopSpinner)
+            addView(warningCheck)
+            addView(note)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Dashcam: segment, loop och hastighetsvarning")
+            .setView(layout)
+            .setNegativeButton("Avbryt", null)
+            .setPositiveButton("Spara") { _, _ ->
+                prefs.edit()
+                    .putInt("segment_minutes", segmentChoices[segmentSpinner.selectedItemPosition])
+                    .putInt("loop_limit_gb", loopChoices[loopSpinner.selectedItemPosition])
+                    .putBoolean("speed_warning", warningCheck.isChecked)
+                    .apply()
+                Toast.makeText(this, "Dashcam-inställningar sparade", Toast.LENGTH_SHORT).show()
+                updateHud()
+            }
+            .show()
+    }
+
+    /** Diskret ljudsignal vid överfart, med cooldown så det inte piper konstant. */
+    private fun maybeWarnSpeed(kmh: Double?) {
+        val now = SystemClock.elapsedRealtime()
+        val gpsFresh = GpsStatusLogic.state(lastLocationElapsedMs, now, kmh != null) == GpsStatusLogic.State.LIVE
+        val limit = currentSpeedLimitKmh.takeIf {
+            SpeedLimitLogic.isLimitFresh(speedLimitFetchedElapsedMs, now, gpsFresh)
+        }
+        val enabled = videoPrefs().getBoolean("speed_warning", true)
+        if (SpeedLimitLogic.shouldWarn(kmh, limit, enabled, lastSpeedWarningElapsedMs, now)) {
+            lastSpeedWarningElapsedMs = now
+            runCatching {
+                val tone = toneGenerator ?: ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60)
+                    .also { toneGenerator = it }
+                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 250)
+            }
+        }
+    }
+
     /** Live camera HUD without decorative filters, stickers, or frame overlays. */
     private fun updateHud() {
         if (!::speedText.isInitialized || !::effectTint.isInitialized || !::speedSubtitle.isInitialized) return
@@ -460,6 +579,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             GpsStatusLogic.State.LIVE -> "KM/H  ·  LIVE GPS"
         }
         speedText.setTypeface(null, Typeface.BOLD)
+        val now = SystemClock.elapsedRealtime()
+        val limitFresh = SpeedLimitLogic.isLimitFresh(
+            speedLimitFetchedElapsedMs, now, gpsState == GpsStatusLogic.State.LIVE
+        )
+        val limit = currentSpeedLimitKmh.takeIf { limitFresh }
+        if (::speedLimitText.isInitialized) {
+            speedLimitText.text = limit?.toString() ?: "--"
+        }
+        val overLimit = videoPrefs().getBoolean("speed_warning", true) &&
+            SpeedLimitLogic.isOverLimit(currentKmh, limit)
+        speedText.setTextColor(if (overLimit) Color.parseColor("#FF5252") else Color.WHITE)
     }
     private fun makeVideoCapture(cameraInfo: androidx.camera.core.CameraInfo): Pair<Preview, VideoCapture<Recorder>> {
         val camera2Info = Camera2CameraInfo.from(cameraInfo)
@@ -734,10 +864,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }.getOrDefault(false)
 
     private fun startRecording() {
-        val capture = videoCapture ?: return
+        if (sessionActive || recording != null) return
+        sessionSegmentMinutes = videoPrefs().getInt("segment_minutes", 3)
+        sessionLoopLimitBytes = videoPrefs().getInt("loop_limit_gb", 10).toLong() * 1024L * 1024L * 1024L
+        sessionActive = true
+        segmentIndex = 0
+        previousSegmentUri = null
+        restartAfterFinalize = false
+        startSegment()
+    }
+
+    /** Startar ett segment (bak + eventuell front). Anropas även automatiskt vid segmentbyte. */
+    private fun startSegment() {
+        val capture = videoCapture ?: run { sessionActive = false; return }
         val stabilization = RecordingStabilizer.get(this)
         val burnHud = videoPrefs().getBoolean("burn_hud", true)
         val keepOriginal = videoPrefs().getBoolean("keep_original", true)
+        segmentIndex++
+        currentSegmentLocked = false
         val values = ContentValues().apply { put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_${System.currentTimeMillis()}.mp4"); put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS") }
         val options = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(values).build()
         var pending = capture.output.prepareRecording(this, options)
@@ -746,69 +890,135 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         hudSamples.clear()
         locationSamples.add("elapsed_ms,utc_ms,latitude,longitude,speed_kmh,accuracy_m")
         startElapsed = SystemClock.elapsedRealtime()
-        // Separate front MP4 is used instead of falsely claiming a composited picture-in-picture MP4.
-        frontCapture?.let { front ->
-            val frontValues = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_SELFIE_${System.currentTimeMillis()}.mp4")
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS")
-            }
-            val frontOptions = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
-                .setContentValues(frontValues).build()
-            try {
-                frontRecording = front.output.prepareRecording(this, frontOptions)
-                    .start(ContextCompat.getMainExecutor(this)) { frontEvent ->
-                        if (frontEvent is VideoRecordEvent.Finalize) {
-                            frontRecording = null
-                            if (frontEvent.hasError()) statusText.text = "Selfievideo misslyckades: ${frontEvent.error}"
-                            else stabilizer.enqueue(frontEvent.outputResults.outputUri, stabilization) { _, message -> if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
-                        }
-                    }
-            } catch (e: Exception) { statusText.text = "Selfie kunde inte startas: ${e.message}" }
-        }
+        startFrontSegment(stabilization)
         recording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> {
                     setRecordingUi(true)
                     startLocation()
-                    statusText.text = "● REC"
+                    statusText.text = if (sessionSegmentMinutes > 0) "● REC · SEGMENT $segmentIndex" else "● REC"
                     sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
                         sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_GAME)
                     }
+                    scheduleSegmentRoll()
                 }
                 is VideoRecordEvent.Finalize -> {
                     recording = null
-                    cancelIncidentCountdown()
-                    sensorManager.unregisterListener(this@MainActivity)
-                    restoreCameraScreen()
-                    setRecordingUi(false)
+                    cancelSegmentTimer()
+                    val restart = restartAfterFinalize && sessionActive && !event.hasError()
+                    restartAfterFinalize = false
+                    if (!restart) {
+                        sessionActive = false
+                        cancelIncidentCountdown()
+                        sensorManager.unregisterListener(this@MainActivity)
+                        restoreCameraScreen()
+                        setRecordingUi(false)
+                    }
                     if (!event.hasError()) lastVideoUri = event.outputResults.outputUri
-                    statusText.text = if (event.hasError()) "Inspelningsfel: ${event.error}" else "Video sparad i Movies/SpeedCamGPS"
+                    statusText.text = when {
+                        event.hasError() -> "Inspelningsfel: ${event.error}"
+                        restart -> "● REC · SEGMENT ${segmentIndex + 1}"
+                        else -> "Video sparad i Movies/SpeedCamGPS"
+                    }
                     startLocation()
                     if (!event.hasError()) {
                         saveTelemetry()
                         val sourceUri = event.outputResults.outputUri
+                        val locked = currentSegmentLocked
+                        segmentStore.register(sourceUri, locked = locked)
+                        if (!locked) previousSegmentUri = sourceUri
+                        segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(sourceUri.toString()))
                         if (!burnHud && stabilization == RecordingStabilizer.Strength.OFF) {
-                            statusText.text = "Video sparad utan omkodning"
+                            if (!restart) statusText.text = "Video sparad utan omkodning"
                         } else {
-                            val mapFrame = if (burnHud) captureMiniMap() else null
                             val samples = hudSamples.toList()
                             val useHevc = videoPrefs().getBoolean("use_hevc", true)
-                            stabilizer.enqueue(sourceUri, stabilization, samples, mapFrame, useHevc, includeHud = burnHud) { uri, message ->
+                            // Rutt ritas från samplena i exporten; ingen kart-stillbild behövs.
+                            stabilizer.enqueue(sourceUri, stabilization, samples, null, useHevc, includeHud = burnHud) { uri, message ->
                                 if (!isDestroyed) {
                                     if (uri != null && isReadableNonEmpty(uri)) {
+                                        segmentStore.register(uri, locked = locked)
                                         if (lastVideoUri == sourceUri) lastVideoUri = uri
-                                        if (!keepOriginal) contentResolver.delete(sourceUri, null, null)
+                                        if (!keepOriginal) {
+                                            contentResolver.delete(sourceUri, null, null)
+                                            segmentStore.remove(sourceUri)
+                                        }
+                                        segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(uri.toString()))
                                     }
                                     Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                                 }
                             }
                         }
                     }
+                    if (restart) startSegment()
                 }
             }
         }
     }
+
+    /**
+     * Frontkameran segmenteras i samma takt som bakkameran. Om frontfilen
+     * fortfarande avslutas vid segmentbyte startar den igen så snart den är klar.
+     */
+    private fun startFrontSegment(stabilization: RecordingStabilizer.Strength) {
+        val front = frontCapture ?: return
+        if (frontRecording != null) return
+        val frontValues = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_SELFIE_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS")
+        }
+        val frontOptions = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(frontValues).build()
+        try {
+            frontRecording = front.output.prepareRecording(this, frontOptions)
+                .start(ContextCompat.getMainExecutor(this)) { frontEvent ->
+                    if (frontEvent is VideoRecordEvent.Finalize) {
+                        frontRecording = null
+                        if (frontEvent.hasError()) {
+                            if (sessionActive) statusText.text = "Selfievideo misslyckades: ${frontEvent.error}"
+                        } else {
+                            val frontUri = frontEvent.outputResults.outputUri
+                            val locked = currentSegmentLocked
+                            segmentStore.register(frontUri, locked = locked)
+                            segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(frontUri.toString()))
+                            stabilizer.enqueue(frontUri, stabilization) { uri, message ->
+                                if (uri != null && isReadableNonEmpty(uri)) {
+                                    segmentStore.register(uri, locked = locked)
+                                    segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(uri.toString()))
+                                }
+                                if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        // Segmentbyte hann före frontfilens avslut: starta nästa frontsegment nu.
+                        if (sessionActive && recording != null) startFrontSegment(RecordingStabilizer.get(this))
+                    }
+                }
+        } catch (e: Exception) { statusText.text = "Selfie kunde inte startas: ${e.message}" }
+    }
+
+    private fun scheduleSegmentRoll() {
+        cancelSegmentTimer()
+        if (sessionSegmentMinutes <= 0) return
+        val timer = Runnable {
+            if (sessionActive && recording != null && incidentCountdown == null &&
+                SegmentLogic.isSegmentDue(startElapsed, SystemClock.elapsedRealtime(), sessionSegmentMinutes)
+            ) {
+                // Avsluta segmentet snyggt; Finalize startar nästa automatiskt.
+                restartAfterFinalize = true
+                recording?.stop()
+                frontRecording?.stop()
+            }
+        }
+        segmentTimer = timer
+        segmentHandler.postDelayed(timer, sessionSegmentMinutes * 60_000L)
+    }
+
+    private fun cancelSegmentTimer() {
+        segmentTimer?.let(segmentHandler::removeCallbacks)
+        segmentTimer = null
+    }
+
     private data class RecentVideo(
         val uri: android.net.Uri,
         val name: String,
@@ -935,6 +1145,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun stopRecording() {
+        // Användarstopp avslutar hela sessionen, även mellan segment.
+        sessionActive = false
+        restartAfterFinalize = false
+        cancelSegmentTimer()
         cancelIncidentCountdown()
         sensorManager.unregisterListener(this)
         recording?.stop()
@@ -974,8 +1188,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun startIncidentCountdown() {
         if (recording == null || incidentCountdown != null) return
+        // Lås föregående och aktuellt segment så loopen aldrig raderar dem.
+        currentSegmentLocked = true
+        segmentStore.lock(previousSegmentUri)
         incidentStopAt = SystemClock.elapsedRealtime() + 10_000L
-        Toast.makeText(this, "Kraftigt ryck registrerat – videon avslutas om 10 sekunder", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Kraftigt ryck – segment låst 🔒 Videon avslutas om 10 sekunder", Toast.LENGTH_LONG).show()
         val tick = object : Runnable {
             override fun run() {
                 if (recording == null) { cancelIncidentCountdown(); return }
@@ -985,7 +1202,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     incidentStopAt = 0L
                     stopRecording()
                 } else {
-                    statusText.text = "● REC • STOPP OM ${remaining}s"
+                    statusText.text = "● REC 🔒 STOPP OM ${remaining}s"
                     incidentHandler.postDelayed(this, 1000L)
                 }
             }
@@ -1023,14 +1240,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    private fun captureMiniMap(): Bitmap? {
-        if (!::miniMap.isInitialized || miniMap.width <= 0 || miniMap.height <= 0) return null
-        return runCatching {
-            Bitmap.createBitmap(miniMap.width, miniMap.height, Bitmap.Config.ARGB_8888).also { bitmap ->
-                miniMap.draw(Canvas(bitmap))
-            }
-        }.getOrNull()
-    }
     private fun saveTelemetry() {
         // GPS sidecar CSV; not burned into video in this MVP.
         try {
@@ -1041,7 +1250,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
     override fun onDestroy() {
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
+        cancelSegmentTimer()
         cancelIncidentCountdown()
+        speedLimitFetcher.shutdown()
+        toneGenerator?.release()
+        toneGenerator = null
         sensorManager.unregisterListener(this)
         restoreCameraScreen()
         recording?.stop()
