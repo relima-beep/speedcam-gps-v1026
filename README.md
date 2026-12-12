@@ -2,7 +2,7 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.28-vakt** (`versionCode 36`)  
+Aktuell version: **10.29-miniatyrer** (`versionCode 37`)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
@@ -27,13 +27,20 @@ Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för
   låst segment, vid ett ordentligt ryck (standard av)
 - Fartkameravarningar från OpenStreetMap med avstånd i banner vid
   500 m och 200 m (standard på)
+- Miniatyrbild bredvid varje film i filmlistan, med märkning för låst
+  segment, startorsak (manuell/autostart/parkering/incident), frontvideo
+  och HUD-export
+- Samma inbrända HUD för alla inspelningar oavsett startorsak – även
+  autostartade, parkeringsvakts- och incidentfilmer samt frontvideon –
+  med tidsstämpel och startorsak inbrända; utan GPS visas `-- km/h` och
+  `GPS SÖKER` i stället för att HUD utelämnas
 
 ## Viktigt om export
 
 Inställningen **Originalvideo och HUD-export** styr:
 
 - **Behåll originalvideo efter export** – på som standard. Stängs den av tas originalet bort först efter lyckad och verifierad export.
-- **Bränn in GPS-HUD** – på som standard. Om både HUD och stabilisering är av kodas bakvideon inte om alls.
+- **Bränn in GPS-HUD** – på som standard. Om både HUD och stabilisering är av kodas videon inte om alls, oavsett startorsak.
 
 Exakta koordinater kan finnas inbrända i exporterad video och i CSV-filen. Tänk på det före delning.
 
