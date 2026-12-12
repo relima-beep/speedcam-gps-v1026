@@ -2,7 +2,7 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.26-trygg-bas** (`versionCode 34`)  
+Aktuell version: **10.27-dashcam** (`versionCode 35`)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
@@ -16,6 +16,11 @@ Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för
 - Video i `Movies/SpeedCamGPS`
 - Valbar inbränd HUD och translationsbaserad stabilisering vid export via Media3
 - Originalvideon behålls som standard efter export
+- Segmentinspelning (1/3/5 min, standard 3) med loop-gräns (2/5/10/20 GB, standard 10);
+  äldsta olåsta segment raderas automatiskt, incidentsegment låses 🔒
+- Rörlig rutt i den inbrända HUD-exporten, ritad från GPS-samplena
+- Hastighetsgräns från OpenStreetMap som rund skylt i live-HUD, med varning
+  (röd hastighet + ljud) vid mer än 5 km/h över gränsen
 
 ## Viktigt om export
 
@@ -45,6 +50,15 @@ GitHub Actions-flödet `.github/workflows/build-apk.yml` kör enhetstester och b
 Den aktuella koden finns i `app/src/main/java/com/speedcam/gps/`. Äldre dubbletter, ändringszippar och test-APK:er från v10.25-arkivet ingår medvetet inte i det här rena projektet.
 
 `EffectStudio.kt`, `ChallengeEngine.kt` och `SpeedOverlay.kt` finns kvar som förberedda/experimentella delar men är ännu inte inkopplade i huvudgränssnittet. Livestreaminställningarna sparar bara plattform/serveradress; själva sändningen är inte implementerad.
+
+## Dashcam-inställningar (v10.27)
+
+Under **Inställningar → Dashcam: segment, loop och hastighetsvarning** väljs
+segmentlängd, loop-gräns och om hastighetsvarningen ska vara på. Loopen rör
+bara filer appen själv registrerat; låsta incidentsegment raderas aldrig
+automatiskt. Hastighetsgränsen hämtas från OpenStreetMap/Overpass (positionen
+skickas dit vid hämtning) och kan saknas eller vara fel – vägskyltar gäller.
+Se `CHANGELOG-v10.27.md` för detaljer och testchecklista.
 
 ## Testchecklista för v10.26
 
