@@ -33,7 +33,7 @@ object AutoStartLogic {
         drivingSinceElapsedMs: Long,
         stillSinceElapsedMs: Long,
     ): Triple<Action, Long, Long> {
-        if (speedKmh == null || speedKmh.isNaN()) {
+        if (speedKmh == null || !speedKmh.isFinite() || speedKmh < 0.0) {
             // Okänd hastighet nollställer körbekräftelsen men inte stillatiden:
             // GPS-bortfall i tunnel ska inte autostoppa, och inte heller autostarta.
             return Triple(Action.NONE, 0L, stillSinceElapsedMs)
@@ -80,7 +80,7 @@ object ParkingLogic {
 
     /** Körning igen avslutar vakten (autostart kan ta över om den är på). */
     fun shouldLeaveGuard(speedKmh: Double?): Boolean =
-        speedKmh != null && !speedKmh.isNaN() && speedKmh >= AutoStartLogic.DRIVE_SPEED_KMH
+        speedKmh != null && speedKmh.isFinite() && speedKmh >= AutoStartLogic.DRIVE_SPEED_KMH
 }
 
 /**
@@ -96,6 +96,9 @@ class IncidentDetector {
 
     /** Mata in ett accelerometervärde (m/s², total magnitud). Sant = incident. */
     fun onMagnitude(magnitude: Float, nowElapsedMs: Long): Boolean {
+        // Ogiltiga sensorvärden (NaN/oändligt/negativt) får varken utlösa
+        // incident eller förgifta nästa jämförelse.
+        if (!magnitude.isFinite() || magnitude < 0f) return false
         if (magnitude < 3.0f) freeFallTimestamp = nowElapsedMs
         val change = kotlin.math.abs(magnitude - lastMagnitude)
         lastMagnitude = magnitude
@@ -124,6 +127,7 @@ class IncidentDetector {
         lastMagnitude = 9.8f
         freeFallTimestamp = 0L
         candidateTimestamp = 0L
+        lastTriggerTimestamp = 0L
     }
 }
 
@@ -150,7 +154,8 @@ object SpeedCameraLogic {
         val a = sin(dLat / 2) * sin(dLat / 2) +
             cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
             sin(dLon / 2) * sin(dLon / 2)
-        return earthRadius * 2 * atan2(sqrt(a), sqrt(1 - a))
+        val clamped = a.coerceIn(0.0, 1.0)
+        return earthRadius * 2 * atan2(sqrt(clamped), sqrt(1 - clamped))
     }
 
     /** Bäring från punkt 1 till punkt 2 i grader 0–360, 0 = norr. */
@@ -203,6 +208,7 @@ object SpeedCameraLogic {
      * Varna bara när steget ökar jämfört med [alreadyWarnedStage] för kameran.
      */
     fun warningStage(distanceMeters: Double): Int = when {
+        !distanceMeters.isFinite() || distanceMeters < 0.0 -> 0
         distanceMeters <= WARN_NEAR_METERS -> 2
         distanceMeters <= WARN_FAR_METERS -> 1
         else -> 0
@@ -213,11 +219,12 @@ object SpeedCameraLogic {
 
     fun isDataFresh(fetchedElapsedMs: Long, nowElapsedMs: Long, gpsFresh: Boolean): Boolean {
         if (!gpsFresh || fetchedElapsedMs <= 0L) return false
-        return nowElapsedMs - fetchedElapsedMs <= DATA_MAX_AGE_MS
+        return nowElapsedMs - fetchedElapsedMs in 0..DATA_MAX_AGE_MS
     }
 
     /** Bygger kamera från OSM-taggar defensivt; null om position saknas/ogiltig. */
     fun cameraFromTags(id: Long, latitude: Double?, longitude: Double?, tags: Map<String, String>): SpeedCamera? {
+        if (id <= 0L) return null
         if (latitude == null || longitude == null) return null
         if (!latitude.isFinite() || !longitude.isFinite()) return null
         if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return null
