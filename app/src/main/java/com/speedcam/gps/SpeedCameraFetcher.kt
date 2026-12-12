@@ -37,13 +37,15 @@ class SpeedCameraFetcher(
             Double.MAX_VALUE
         }
         val age = if (hasFetched) now - lastFetchElapsedMs else Long.MAX_VALUE
-        val shouldFetch = when {
-            !hasFetched -> true
-            age < MIN_INTERVAL_MS -> false
-            moved > MOVE_THRESHOLD_METERS -> true
-            age > REFRESH_AFTER_MS && moved > 100.0 -> true
-            else -> false
-        }
+        val shouldFetch = FetchGateLogic.shouldFetch(
+            hasFetched = hasFetched,
+            ageMs = age,
+            movedMeters = moved,
+            minIntervalMs = MIN_INTERVAL_MS,
+            moveThresholdMeters = MOVE_THRESHOLD_METERS,
+            refreshAfterMs = REFRESH_AFTER_MS,
+            refreshMoveMeters = 100.0,
+        )
         if (!shouldFetch) return
         hasFetched = true
         lastFetchElapsedMs = now
