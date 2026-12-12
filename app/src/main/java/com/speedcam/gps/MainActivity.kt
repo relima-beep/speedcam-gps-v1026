@@ -29,8 +29,13 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.util.LruCache
+import android.util.Size
+import android.widget.ImageView
+import android.widget.ScrollView
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -122,6 +127,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var sessionLoopLimitBytes = 10L * 1024 * 1024 * 1024
     private var restartAfterFinalize = false
     private var currentSegmentLocked = false
+    // Startorsak och sampel per segment, så exporten (även frontkamerans och
+    // efter segmentbyte) alltid får rätt HUD-data och märkning.
+    private class SegmentState(
+        var trigger: RecordingTrigger,
+        val startedWallMs: Long,
+    ) {
+        val hudSamples = mutableListOf<SpeedCamHudSample>()
+        val locationSamples = mutableListOf<String>()
+        var locked = false
+    }
+    private var sessionTrigger = RecordingTrigger.MANUAL
+    private var currentSegmentState: SegmentState? = null
+    // Pågående exporter håller foreground service vid liv i bakgrunden.
+    private var pendingExports = 0
+    private val thumbnailCache = LruCache<String, Bitmap>(64)
+    private val thumbnailExecutor = java.util.concurrent.Executors.newFixedThreadPool(3) { runnable ->
+        Thread(runnable, "speedcam-thumbnails").apply { isDaemon = true }
+    }
     private var previousSegmentUri: android.net.Uri? = null
     // Hastighetsgräns med varning (v10.27).
     private lateinit var speedLimitText: TextView
@@ -171,8 +194,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
     private val locationClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
-    private val locationSamples = mutableListOf<String>()
-    private val hudSamples = mutableListOf<SpeedCamHudSample>()
+    private var locationSamples = mutableListOf<String>()
+    private var hudSamples = mutableListOf<SpeedCamHudSample>()
     private var lastVideoUri: android.net.Uri? = null
     private var startElapsed = 0L
     private val stabilizer by lazy { StabilizedVideoExporter(applicationContext) }
@@ -668,6 +691,8 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                 RecordingService.start(this, if (sessionParkingEvent) "Parkeringsevent spelas in 🔒" else "● Spelar in")
             parkingGuardActive ->
                 RecordingService.start(this, "🅿 Parkeringsvakt aktiv")
+            pendingExports > 0 ->
+                RecordingService.start(this, "Exporterar video med inbränd HUD…")
             guardFeaturesEnabled() ->
                 RecordingService.start(this, "SpeedCam vaktar (autostart/parkering på)")
             else -> RecordingService.stop(this)
@@ -1125,6 +1150,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         if (sessionActive || recording != null) return
         sessionAutoStarted = autoStarted
         sessionParkingEvent = parkingEvent
+        sessionTrigger = TriggerLogic.fromFlags(autoStarted, parkingEvent)
         sessionSegmentMinutes = SettingsLogic.segmentMinutes(
             videoPrefs().getInt(SettingsLogic.KEY_SEGMENT_MINUTES, SettingsLogic.DEFAULT_SEGMENT_MINUTES))
         sessionLoopLimitBytes = SettingsLogic.loopLimitBytes(
@@ -1144,15 +1170,17 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         val keepOriginal = videoPrefs().getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
         segmentIndex++
         currentSegmentLocked = false
-        val values = ContentValues().apply { put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_${System.currentTimeMillis()}.mp4"); put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS") }
+        val state = SegmentState(sessionTrigger, System.currentTimeMillis())
+        currentSegmentState = state
+        hudSamples = state.hudSamples
+        locationSamples = state.locationSamples
+        val values = ContentValues().apply { put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_${state.trigger.fileTag}_${System.currentTimeMillis()}.mp4"); put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS") }
         val options = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(values).build()
         var pending = capture.output.prepareRecording(this, options)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) pending = pending.withAudioEnabled()
-        locationSamples.clear()
-        hudSamples.clear()
         locationSamples.add(CsvLogic.HEADER)
         startElapsed = SystemClock.elapsedRealtime()
-        startFrontSegment(stabilization)
+        startFrontSegment(stabilization, state)
         recording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> {
@@ -1197,36 +1225,17 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     }
                     startLocation()
                     if (!event.hasError()) {
-                        saveTelemetry()
+                        saveTelemetry(state.locationSamples)
                         val sourceUri = event.outputResults.outputUri
-                        val locked = currentSegmentLocked
+                        val locked = state.locked || currentSegmentLocked
                         segmentStore.register(sourceUri, locked = locked)
                         if (!locked) previousSegmentUri = sourceUri
                         segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(sourceUri.toString()))
-                        if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF)) {
-                            if (!restart) statusText.text = "Video sparad utan omkodning"
-                        } else {
-                            val samples = hudSamples.toList()
-                            val useHevc = videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
-                            // Rutt ritas från samplena i exporten; ingen kart-stillbild behövs.
-                            stabilizer.enqueue(sourceUri, stabilization, samples, null, useHevc, includeHud = burnHud) { uri, message ->
-                                if (!isDestroyed) {
-                                    if (uri != null && isReadableNonEmpty(uri)) {
-                                        // Incident kan ha låst originalet medan exporten pågick:
-                                        // exportkopian ska då också vara låst.
-                                        val lockedNow = locked || segmentStore.isLocked(sourceUri)
-                                        segmentStore.register(uri, locked = lockedNow)
-                                        if (lastVideoUri == sourceUri) lastVideoUri = uri
-                                        if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
-                                            contentResolver.delete(sourceUri, null, null)
-                                            segmentStore.remove(sourceUri)
-                                        }
-                                        segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(uri.toString()))
-                                    }
-                                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
+                        // Samma export oavsett startorsak: manuell, autostart,
+                        // parkering och incident får alla inbränd HUD enligt
+                        // inställningarna – även utan GPS-sampel (GPS SÖKER).
+                        val exported = enqueueExport(sourceUri, stabilization, burnHud, keepOriginal, state, locked)
+                        if (!exported && !restart) statusText.text = "Video sparad utan omkodning"
                     }
                     if (restart) startSegment()
                 }
@@ -1238,11 +1247,13 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
      * Frontkameran segmenteras i samma takt som bakkameran. Om frontfilen
      * fortfarande avslutas vid segmentbyte startar den igen så snart den är klar.
      */
-    private fun startFrontSegment(stabilization: RecordingStabilizer.Strength) {
+    private fun startFrontSegment(stabilization: RecordingStabilizer.Strength, state: SegmentState) {
         val front = frontCapture ?: return
         if (frontRecording != null) return
+        val burnHud = videoPrefs().getBoolean(SettingsLogic.KEY_BURN_HUD, SettingsLogic.DEFAULT_BURN_HUD)
+        val keepOriginal = videoPrefs().getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
         val frontValues = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_SELFIE_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_SELFIE_${state.trigger.fileTag}_${System.currentTimeMillis()}.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS")
         }
@@ -1257,22 +1268,70 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                             if (sessionActive) statusText.text = "Selfievideo misslyckades: ${frontEvent.error}"
                         } else {
                             val frontUri = frontEvent.outputResults.outputUri
-                            val locked = currentSegmentLocked
+                            val locked = state.locked
                             segmentStore.register(frontUri, locked = locked)
                             segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(frontUri.toString()))
-                            stabilizer.enqueue(frontUri, stabilization) { uri, message ->
-                                if (uri != null && isReadableNonEmpty(uri)) {
-                                    segmentStore.register(uri, locked = locked || segmentStore.isLocked(frontUri))
-                                    segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(uri.toString()))
-                                }
-                                if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                            }
+                            // Frontvideon får samma inbrända HUD som bakvideon,
+                            // med segmentets egna sampel och startorsak.
+                            enqueueExport(frontUri, stabilization, burnHud, keepOriginal, state, locked)
                         }
                         // Segmentbyte hann före frontfilens avslut: starta nästa frontsegment nu.
-                        if (sessionActive && recording != null) startFrontSegment(RecordingStabilizer.get(this))
+                        val nextState = currentSegmentState
+                        if (sessionActive && recording != null && nextState != null) {
+                            startFrontSegment(RecordingStabilizer.get(this), nextState)
+                        }
                     }
                 }
         } catch (e: Exception) { statusText.text = "Selfie kunde inte startas: ${e.message}" }
+    }
+
+    /**
+     * Export med inbränd HUD enligt inställningarna – identiskt för manuell,
+     * autostartad, parkerings- och incidentinspelning, bak- som frontkamera.
+     * Returnerar false bara när inställningarna säger att ingen omkodning
+     * behövs (HUD av + stabilisering av). Exporten håller foreground service
+     * vid liv tills den är klar, även om appen lagts i bakgrunden efter
+     * autostopp/sensorstopp, och registrering/låsning sker även om
+     * aktiviteten hunnit förstöras.
+     */
+    private fun enqueueExport(
+        sourceUri: android.net.Uri,
+        stabilization: RecordingStabilizer.Strength,
+        burnHud: Boolean,
+        keepOriginal: Boolean,
+        state: SegmentState,
+        locked: Boolean,
+    ): Boolean {
+        if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF, state.trigger)) {
+            return false
+        }
+        val useHevc = videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
+        pendingExports++
+        refreshGuardService()
+        stabilizer.enqueue(
+            sourceUri, stabilization, state.hudSamples.toList(), null, useHevc,
+            includeHud = burnHud,
+            triggerLabel = state.trigger.label,
+            startedWallMs = state.startedWallMs,
+            outputTag = state.trigger.fileTag,
+        ) { uri, message ->
+            pendingExports = (pendingExports - 1).coerceAtLeast(0)
+            if (uri != null && isReadableNonEmpty(uri)) {
+                // Incident kan ha låst originalet medan exporten pågick:
+                // exportkopian ska då också vara låst.
+                val lockedNow = locked || state.locked || segmentStore.isLocked(sourceUri)
+                segmentStore.register(uri, locked = lockedNow)
+                if (lastVideoUri == sourceUri) lastVideoUri = uri
+                if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
+                    runCatching { contentResolver.delete(sourceUri, null, null) }
+                    segmentStore.remove(sourceUri)
+                }
+                segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(uri.toString()))
+            }
+            if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            refreshGuardService()
+        }
+        return true
     }
 
     private fun scheduleSegmentRoll() {
@@ -1353,16 +1412,108 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             return
         }
 
-        val labels = videos.map { video ->
+        // Miniatyrbild bredvid varje film: original, exporter, segment,
+        // låsta incidentsegment, frontvideo och automatiska inspelningar.
+        val lockedUris = segmentStore.records().filter { it.locked }.map { it.uri }.toSet()
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        var dialog: AlertDialog? = null
+        videos.forEach { video ->
             val minutes = (video.durationMs / 60000L).toString().padStart(2, '0')
             val seconds = ((video.durationMs / 1000L) % 60L).toString().padStart(2, '0')
             val date = java.text.SimpleDateFormat("d MMM, HH:mm", Locale.getDefault())
                 .format(java.util.Date(video.dateAddedSeconds * 1000L))
-            "${video.name}  •  $date  •  $minutes:$seconds"
-        }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("Senaste filmerna")
-            .setItems(labels) { _, index -> playVideoInsideApp(videos[index]) }
-            .setPositiveButton("Stäng", null).show()
+            val badge = VideoLabelLogic.badge(video.name, video.uri.toString() in lockedUris)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    dialog?.dismiss()
+                    playVideoInsideApp(video)
+                }
+            }
+            val thumbnail = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(96), dp(54)).apply { marginEnd = dp(12) }
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setBackgroundColor(0xFF23262D.toInt())
+                contentDescription = "Miniatyr för ${video.name}"
+            }
+            loadThumbnailAsync(thumbnail, video)
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(TextView(this).apply {
+                text = video.name
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                maxLines = 2
+            })
+            texts.addView(TextView(this).apply {
+                text = listOfNotNull("$date  •  $minutes:$seconds", badge).joinToString("  •  ")
+                setTextColor(0xFFB8BDC7.toInt())
+                textSize = 12f
+            })
+            row.addView(thumbnail)
+            row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            list.addView(row)
+        }
+        val scroll = ScrollView(this).apply { addView(list) }
+        dialog = AlertDialog.Builder(this).setTitle("Senaste filmerna")
+            .setView(scroll)
+            .setPositiveButton("Stäng", null)
+            .create()
+        dialog.show()
+    }
+
+    /**
+     * Laddar miniatyrbilden asynkront med cache så filmlistan inte hackar.
+     * Platshållaren (mörk ruta) visas medan bilden laddas och vid fel, t.ex.
+     * om filen raderats eller inte kan läsas – listan kraschar aldrig.
+     */
+    private fun loadThumbnailAsync(imageView: ImageView, video: RecentVideo) {
+        val widthPx = dp(192)
+        val heightPx = dp(108)
+        val key = ThumbnailLogic.cacheKey(video.uri.toString(), widthPx, heightPx)
+        imageView.tag = key
+        thumbnailCache.get(key)?.let { cached ->
+            imageView.setImageBitmap(cached)
+            return
+        }
+        imageView.setImageDrawable(null)
+        runCatching {
+            thumbnailExecutor.execute {
+                val bitmap = runCatching {
+                    contentResolver.loadThumbnail(video.uri, Size(widthPx, heightPx), null)
+                }.getOrNull() ?: runCatching {
+                    val retriever = android.media.MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(this, video.uri)
+                        retriever.getFrameAtTime(
+                            ThumbnailLogic.frameTimeUs(video.durationMs),
+                            android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        )?.let { frame ->
+                            if (frame.width > widthPx) {
+                                Bitmap.createScaledBitmap(frame, widthPx, heightPx, true)
+                                    .also { if (it !== frame) frame.recycle() }
+                            } else {
+                                frame
+                            }
+                        }
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
+                }.getOrNull()
+                if (bitmap != null) {
+                    thumbnailCache.put(key, bitmap)
+                    imageView.post {
+                        if (imageView.tag == key) imageView.setImageBitmap(bitmap)
+                    }
+                }
+            }
+        }
     }
 
     private fun playVideoInsideApp(video: RecentVideo) {
@@ -1469,6 +1620,10 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         if (recording == null || incidentCountdown != null) return
         // Lås föregående och aktuellt segment så loopen aldrig raderar dem.
         currentSegmentLocked = true
+        currentSegmentState?.let { state ->
+            state.locked = true
+            state.trigger = TriggerLogic.upgradedForIncident(state.trigger)
+        }
         segmentStore.lock(previousSegmentUri)
         incidentStopAt = SystemClock.elapsedRealtime() + 10_000L
         Toast.makeText(this, "Kraftigt ryck – segment låst 🔒 Videon avslutas om 10 sekunder", Toast.LENGTH_LONG).show()
@@ -1520,6 +1675,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         startRecording(autoStarted = false, parkingEvent = true)
         // startSegment nollställer låset för nya segment; sätt det igen för detta.
         currentSegmentLocked = true
+        currentSegmentState?.locked = true
         scheduleParkingStop()
         refreshGuardService()
     }
@@ -1541,12 +1697,12 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    private fun saveTelemetry() {
+    private fun saveTelemetry(samples: List<String>) {
         // GPS sidecar CSV; not burned into video in this MVP.
         try {
             val values = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, "SpeedCam_GPS_${System.currentTimeMillis()}.csv"); put(MediaStore.Downloads.MIME_TYPE, "text/csv"); put(MediaStore.Downloads.RELATIVE_PATH, "Download/SpeedCamGPS") }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
-            contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(locationSamples.joinToString("\n")) }
+            contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(samples.joinToString("\n")) }
         } catch (e: Exception) { statusText.text = "Video sparad; GPS-logg kunde inte sparas" }
     }
     override fun onDestroy() {
@@ -1565,7 +1721,10 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         frontRecording?.stop()
         locationClient.removeLocationUpdates(callback)
         if (::miniMap.isInitialized) miniMap.shutdown()
-        RecordingService.stop(this)
+        thumbnailExecutor.shutdownNow()
+        // Låt tjänsten leva tills pågående exporter är klara; exportens
+        // callback stänger den sedan via refreshGuardService.
+        if (pendingExports == 0) RecordingService.stop(this)
         super.onDestroy()
     }
 }
