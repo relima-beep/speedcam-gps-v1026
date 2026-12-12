@@ -28,6 +28,8 @@ class StabilizedVideoExporter(private val context: Context) {
     private data class Job(val uri: Uri, val strength: RecordingStabilizer.Strength,
                            val samples: List<SpeedCamHudSample>, val roadMap: android.graphics.Bitmap?,
                            val useHevc: Boolean, val includeHud: Boolean,
+                           val triggerLabel: String, val startedWallMs: Long,
+                           val outputTag: String,
                            val result: (Uri?, String) -> Unit)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -42,10 +44,20 @@ class StabilizedVideoExporter(private val context: Context) {
         roadMap: android.graphics.Bitmap? = null,
         useHevc: Boolean = false,
         includeHud: Boolean = false,
+        triggerLabel: String = RecordingTrigger.MANUAL.label,
+        startedWallMs: Long = 0L,
+        outputTag: String = RecordingTrigger.MANUAL.fileTag,
         result: (Uri?, String) -> Unit,
     ) {
-        if ((strength == RecordingStabilizer.Strength.OFF && !includeHud) || uri == Uri.EMPTY) return
-        main.post { queue.add(Job(uri, strength, samples, roadMap, useHevc, includeHud, result)); next() }
+        if ((strength == RecordingStabilizer.Strength.OFF && !includeHud) || uri == Uri.EMPTY) {
+            // Säg alltid ifrån så anroparen kan räkna ned pågående exporter.
+            main.post { result(null, "Ingen omkodning behövs") }
+            return
+        }
+        main.post {
+            queue.add(Job(uri, strength, samples, roadMap, useHevc, includeHud, triggerLabel, startedWallMs, outputTag, result))
+            next()
+        }
     }
 
     private fun next() {
@@ -59,7 +71,7 @@ class StabilizedVideoExporter(private val context: Context) {
                 val stabilizationApplied = effect != null
                 val videoEffects = mutableListOf<androidx.media3.common.Effect>()
                 effect?.let(videoEffects::add)
-                if (job.includeHud) videoEffects.add(OverlayEffect(listOf(RecordedHudOverlay(job.samples, job.roadMap))))
+                if (job.includeHud) videoEffects.add(OverlayEffect(listOf(RecordedHudOverlay(job.samples, job.roadMap, job.triggerLabel, job.startedWallMs))))
                 val temp = File.createTempFile("speedcam_stab_", ".mp4", context.cacheDir)
                 temp.delete()
                 main.post {
@@ -76,7 +88,7 @@ class StabilizedVideoExporter(private val context: Context) {
                             .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                                 worker.execute {
-                                    val saved = runCatching { publish(temp) }.getOrNull()
+                                    val saved = runCatching { publish(temp, job.outputTag) }.getOrNull()
                                     temp.delete()
                                     val doneMessage = when {
                                         saved == null -> "Exportfel; originalet finns kvar"
@@ -109,11 +121,12 @@ class StabilizedVideoExporter(private val context: Context) {
         transformer = null; running = false
         try { job.result(uri, message) } finally { next() }
     }
-    private fun publish(file: File): Uri {
+    private fun publish(file: File, outputTag: String): Uri {
         check(file.length() > 0)
         val resolver = context.contentResolver
+        val safeTag = outputTag.filter { it.isLetterOrDigit() || it == '_' }.ifEmpty { "MANUELL" }
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_EDITED_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_EDITED_${safeTag}_${System.currentTimeMillis()}.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS")
             put(MediaStore.Video.Media.IS_PENDING, 1)
