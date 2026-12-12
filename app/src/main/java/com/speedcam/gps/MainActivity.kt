@@ -2,7 +2,12 @@ package com.speedcam.gps
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
 import android.app.AlertDialog
 import android.widget.EditText
 import android.widget.Toast
@@ -105,10 +110,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var savedSystemUiVisibility = 0
     private val incidentHandler = Handler(Looper.getMainLooper())
     private val sensorManager by lazy { getSystemService(SENSOR_SERVICE) as SensorManager }
-    private var lastAccelerationMagnitude = 9.8f
-    private var freeFallTimestamp = 0L
-    private var lastIncidentTimestamp = 0L
-    private var incidentCandidateTimestamp = 0L
     private var incidentStopAt = 0L
     private var incidentCountdown: Runnable? = null
     // Dashcam-session: segment, loop och incidentlås (v10.27).
@@ -135,6 +136,37 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             updateHud()
         }
     }
+    // Vakt: autostart, parkeringsläge och fartkameror (v10.28).
+    private val incidentDetector = IncidentDetector()
+    private var sessionAutoStarted = false
+    private var sessionParkingEvent = false
+    private var drivingSinceElapsedMs = 0L
+    private var stillSinceElapsedMs = 0L
+    private var parkingGuardActive = false
+    private var parkingStopTimer: Runnable? = null
+    private var lastParkingEventText = ""
+    private lateinit var parkingButton: Button
+    private lateinit var cameraBanner: TextView
+    private var speedCameras: List<SpeedCamera> = emptyList()
+    private var camerasFetchedElapsedMs = 0L
+    private val cameraWarnedStages = mutableMapOf<Long, Int>()
+    private val speedCameraFetcher by lazy {
+        SpeedCameraFetcher { cameras, fetchedAt ->
+            speedCameras = cameras
+            camerasFetchedElapsedMs = fetchedAt
+        }
+    }
+    private val chargingReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_POWER_CONNECTED &&
+                videoPrefs().getBoolean("autostart_charge", false) &&
+                !sessionActive && recording == null && !parkingGuardActive
+            ) {
+                statusText.text = "Laddning ansluten – autostartar"
+                startRecording(autoStarted = true)
+            }
+        }
+    }
     private lateinit var recordButton: Button
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
@@ -151,7 +183,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             currentKmh = kmh
             lastLocationElapsedMs = SystemClock.elapsedRealtime()
             speedLimitFetcher.update(loc.latitude, loc.longitude)
+            speedCameraFetcher.update(loc.latitude, loc.longitude)
             maybeWarnSpeed(kmh)
+            evaluateGuard(loc, kmh)
+            evaluateSpeedCamera(loc, kmh)
             updateHud()
             if (::miniMap.isInitialized) miniMap.update(loc.latitude, loc.longitude, if (loc.hasBearing()) loc.bearing else null)
             if (recording != null) {
@@ -304,6 +339,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             topMargin = dp(100); leftMargin = dp(16)
         })
 
+        // Fartkamerabanner under hastighetsskylten, visas bara vid varning.
+        cameraBanner = TextView(this).apply {
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = rounded(Color.parseColor("#E6B71C1C"), dp(16).toFloat())
+            visibility = View.GONE
+        }
+        root.addView(cameraBanner, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(172)
+        })
+
         pipFrame = FrameLayout(this).apply {
             background = rounded(Color.TRANSPARENT, dp(16).toFloat())
             clipToOutline = true
@@ -338,6 +387,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setOnClickListener { showSettingsMenu() }
         }
         styleUtilityButton(settingsButton)
+        parkingButton = Button(this).apply {
+            text = "🅿 PARKERINGSVAKT AV"
+            isAllCaps = false
+            setOnClickListener { toggleParkingGuard() }
+        }
+        styleUtilityButton(parkingButton)
 
         val quickControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -354,7 +409,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             elevation = dp(8).toFloat()
         }
         bottomPanel.addView(quickControls, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        bottomPanel.addView(settingsButton, LinearLayout.LayoutParams(-1, dp(42)).apply { bottomMargin = dp(10) })
+        val secondRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        secondRow.addView(settingsButton, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) })
+        secondRow.addView(parkingButton, LinearLayout.LayoutParams(0, dp(42), 1f))
+        bottomPanel.addView(secondRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         bottomPanel.addView(recordButton, LinearLayout.LayoutParams(-1, dp(54)))
         root.addView(bottomPanel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
             leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(18)
@@ -381,12 +439,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         updateHud()
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
         gpsStatusHandler.postDelayed(gpsStatusTicker, 1_000L)
-        permissionLauncher.launch(arrayOf(
+        registerReceiver(chargingReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED))
+        val permissions = mutableListOf(
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        ))
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        )
+        // Notisbehörighet för foreground service-notisen; appen fungerar utan den.
+        if (Build.VERSION.SDK_INT >= 33) permissions += Manifest.permission.POST_NOTIFICATIONS
+        permissionLauncher.launch(permissions.toTypedArray())
+        refreshGuardService()
     }
 
     private fun setRecordingUi(active: Boolean) {
@@ -422,6 +485,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             "Digital stabilisering för inspelning",
             "Originalvideo och HUD-export",
             "Dashcam: segment, loop och hastighetsvarning",
+            "Vakt: autostart, parkering och fartkameror",
             "Välj kamera och lins",
             "Senaste filmerna",
             "Dela senaste video",
@@ -434,11 +498,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 1 -> RecordingStabilizer.showSettings(this)
                 2 -> showExportSettings()
                 3 -> showDashcamSettings()
-                4 -> showCameraLensPicker()
-                5 -> showRecentVideos()
-                6 -> shareLatestVideo()
-                7 -> showLiveSettings()
-                8 -> toggleBlackScreen()
+                4 -> showGuardSettings()
+                5 -> showCameraLensPicker()
+                6 -> showRecentVideos()
+                7 -> shareLatestVideo()
+                8 -> showLiveSettings()
+                9 -> toggleBlackScreen()
             } }.setNegativeButton("Stäng", null).show()
     }
 
@@ -535,6 +600,193 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 updateHud()
             }
             .show()
+    }
+
+
+    private fun showGuardSettings() {
+        val prefs = videoPrefs()
+        fun check(label: String, key: String, default: Boolean) = android.widget.CheckBox(this).apply {
+            text = label
+            isChecked = prefs.getBoolean(key, default)
+            textSize = 16f
+        }
+        val autostartDrive = check("Autostarta vid körning (över 15 km/h)", "autostart_drive", false)
+        val autostartCharge = check("Autostarta när laddning ansluts", "autostart_charge", false)
+        val parking = check("Parkeringsläge (vakt vid stillastående)", "parking_mode", false)
+        val cameraWarning = check("Varna för fartkameror (OpenStreetMap)", "camera_warning", true)
+        val note = TextView(this).apply {
+            text = "Autostartad inspelning stoppas automatiskt efter 3 minuters stillastående; " +
+                "manuellt startad inspelning stoppas aldrig automatiskt. Parkeringsvakten " +
+                "spelar bara in vid ett ordentligt ryck och låser segmentet. Vakt och " +
+                "bakgrundsinspelning kräver att appen är igång och visar en notis. " +
+                "Fartkameradata kommer från OpenStreetMap och kan saknas eller vara fel." +
+                if (lastParkingEventText.isNotEmpty()) "\n\nSenaste parkeringsevent: $lastParkingEventText" else ""
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(autostartDrive)
+            addView(autostartCharge)
+            addView(parking)
+            addView(cameraWarning)
+            addView(note)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Vakt: autostart, parkering och fartkameror")
+            .setView(layout)
+            .setNegativeButton("Avbryt", null)
+            .setPositiveButton("Spara") { _, _ ->
+                prefs.edit()
+                    .putBoolean("autostart_drive", autostartDrive.isChecked)
+                    .putBoolean("autostart_charge", autostartCharge.isChecked)
+                    .putBoolean("parking_mode", parking.isChecked)
+                    .putBoolean("camera_warning", cameraWarning.isChecked)
+                    .apply()
+                if (!parking.isChecked && parkingGuardActive && recording == null) stopParkingGuard()
+                refreshGuardService()
+                startLocation()
+                Toast.makeText(this, "Vaktinställningar sparade", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun guardFeaturesEnabled(): Boolean {
+        val prefs = videoPrefs()
+        return prefs.getBoolean("autostart_drive", false) ||
+            prefs.getBoolean("autostart_charge", false) ||
+            prefs.getBoolean("parking_mode", false)
+    }
+
+    /** Håller foreground service igång så länge inspelning eller vakt pågår. */
+    private fun refreshGuardService() {
+        when {
+            recording != null || sessionActive ->
+                RecordingService.start(this, if (sessionParkingEvent) "Parkeringsevent spelas in 🔒" else "● Spelar in")
+            parkingGuardActive ->
+                RecordingService.start(this, "🅿 Parkeringsvakt aktiv")
+            guardFeaturesEnabled() ->
+                RecordingService.start(this, "SpeedCam vaktar (autostart/parkering på)")
+            else -> RecordingService.stop(this)
+        }
+        if (::parkingButton.isInitialized) {
+            parkingButton.text = if (parkingGuardActive) "🅿 VAKT PÅ" else "🅿 PARKERINGSVAKT AV"
+        }
+    }
+
+    /** Autostart/autostopp och automatisk parkeringsvakt utifrån GPS. */
+    private fun evaluateGuard(loc: android.location.Location, kmh: Double?) {
+        val now = SystemClock.elapsedRealtime()
+        val prefs = videoPrefs()
+        val (action, drivingSince, stillSince) = AutoStartLogic.evaluate(
+            speedKmh = kmh,
+            nowElapsedMs = now,
+            recording = sessionActive || recording != null,
+            autoStarted = sessionAutoStarted,
+            autostartDriveEnabled = prefs.getBoolean("autostart_drive", false),
+            drivingSinceElapsedMs = drivingSinceElapsedMs,
+            stillSinceElapsedMs = stillSinceElapsedMs,
+        )
+        drivingSinceElapsedMs = drivingSince
+        stillSinceElapsedMs = stillSince
+        when (action) {
+            AutoStartLogic.Action.START -> if (!parkingGuardActive) {
+                statusText.text = "Körning upptäckt – autostartar"
+                startRecording(autoStarted = true)
+            }
+            AutoStartLogic.Action.STOP -> {
+                statusText.text = "Stillastående – autostoppar"
+                stopRecording()
+            }
+            AutoStartLogic.Action.NONE -> Unit
+        }
+        if (parkingGuardActive && recording == null && ParkingLogic.shouldLeaveGuard(kmh)) {
+            stopParkingGuard()
+            statusText.text = "Körning igen – vakten av"
+        } else if (ParkingLogic.shouldAutoGuard(
+                parkingEnabled = prefs.getBoolean("parking_mode", false),
+                recording = sessionActive || recording != null,
+                guardActive = parkingGuardActive,
+                stillSinceElapsedMs = stillSinceElapsedMs,
+                nowElapsedMs = now,
+            )
+        ) {
+            startParkingGuard()
+        }
+    }
+
+    private fun toggleParkingGuard() {
+        if (parkingGuardActive) {
+            stopParkingGuard()
+            statusText.text = "Parkeringsvakt av"
+        } else if (sessionActive || recording != null) {
+            Toast.makeText(this, "Stoppa inspelningen innan vakten startas", Toast.LENGTH_SHORT).show()
+        } else {
+            startParkingGuard()
+        }
+    }
+
+    private fun startParkingGuard() {
+        if (parkingGuardActive || sessionActive || recording != null) return
+        parkingGuardActive = true
+        incidentDetector.reset()
+        // UI-takt på sensorn: fångar ryck men drar mindre batteri än GAME.
+        sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+        startLocation()
+        refreshGuardService()
+        statusText.text = "🅿 PARKERINGSVAKT PÅ"
+        Toast.makeText(this, "Parkeringsvakt på – spelar in vid ordentligt ryck", Toast.LENGTH_LONG).show()
+    }
+
+    private fun stopParkingGuard() {
+        if (!parkingGuardActive) return
+        parkingGuardActive = false
+        if (recording == null) sensorManager.unregisterListener(this)
+        refreshGuardService()
+    }
+
+    /** Fartkameravarning: banner + ljud vid 500 m och igen vid 200 m. */
+    private fun evaluateSpeedCamera(loc: android.location.Location, kmh: Double?) {
+        if (!::cameraBanner.isInitialized) return
+        val now = SystemClock.elapsedRealtime()
+        val gpsFresh = GpsStatusLogic.state(lastLocationElapsedMs, now, kmh != null) == GpsStatusLogic.State.LIVE
+        val enabled = videoPrefs().getBoolean("camera_warning", true)
+        if (!enabled || !SpeedCameraLogic.isDataFresh(camerasFetchedElapsedMs, now, gpsFresh)) {
+            cameraBanner.visibility = View.GONE
+            return
+        }
+        val course = if (loc.hasBearing() && (kmh ?: 0.0) >= 5.0) loc.bearing.toDouble() else null
+        val nearest = SpeedCameraLogic.nearestAhead(loc.latitude, loc.longitude, course, speedCameras)
+        if (nearest == null) {
+            cameraBanner.visibility = View.GONE
+            return
+        }
+        val distance = nearest.distanceMeters
+        val limit = nearest.camera.maxspeedKmh ?: currentSpeedLimitKmh
+        val speedPart = if (kmh != null && limit != null) {
+            " · ${kmh.toInt()}/$limit km/h"
+        } else if (limit != null) {
+            " · gräns $limit km/h"
+        } else {
+            ""
+        }
+        cameraBanner.text = "📷 Fartkamera ${distance.toInt()} m$speedPart"
+        cameraBanner.visibility = View.VISIBLE
+        val alreadyWarned = cameraWarnedStages[nearest.camera.id] ?: 0
+        if (SpeedCameraLogic.shouldWarn(distance, alreadyWarned, enabled = true)) {
+            cameraWarnedStages[nearest.camera.id] = SpeedCameraLogic.warningStage(distance)
+            runCatching {
+                val tone = toneGenerator ?: ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70)
+                    .also { toneGenerator = it }
+                tone.startTone(ToneGenerator.TONE_PROP_ACK, 300)
+            }
+        }
+        // Rensa varningsminne för kameror långt borta så de kan varna nästa passage.
+        if (cameraWarnedStages.size > 50) cameraWarnedStages.clear()
     }
 
     /** Diskret ljudsignal vid överfart, med cooldown så det inte piper konstant. */
@@ -841,13 +1093,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onStop() {
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
-        // Do not keep GPS running in the background unless a recording is active.
-        if (recording == null) locationClient.removeLocationUpdates(callback)
+        // GPS i bakgrunden bara vid inspelning eller aktiv vakt/autostart.
+        if (recording == null && !parkingGuardActive && !guardFeaturesEnabled()) {
+            locationClient.removeLocationUpdates(callback)
+        }
         super.onStop()
     }
 
     private fun startLocation() {
-        if (recording == null &&
+        if (recording == null && !parkingGuardActive && !guardFeaturesEnabled() &&
             !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
@@ -863,8 +1117,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length > 0L } == true
     }.getOrDefault(false)
 
-    private fun startRecording() {
+    private fun startRecording(autoStarted: Boolean = false, parkingEvent: Boolean = false) {
         if (sessionActive || recording != null) return
+        sessionAutoStarted = autoStarted
+        sessionParkingEvent = parkingEvent
         sessionSegmentMinutes = videoPrefs().getInt("segment_minutes", 3)
         sessionLoopLimitBytes = videoPrefs().getInt("loop_limit_gb", 10).toLong() * 1024L * 1024L * 1024L
         sessionActive = true
@@ -895,6 +1151,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             when (event) {
                 is VideoRecordEvent.Start -> {
                     setRecordingUi(true)
+                    refreshGuardService()
                     startLocation()
                     statusText.text = if (sessionSegmentMinutes > 0) "● REC · SEGMENT $segmentIndex" else "● REC"
                     sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
@@ -910,9 +1167,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     if (!restart) {
                         sessionActive = false
                         cancelIncidentCountdown()
+                        cancelParkingStopTimer()
                         sensorManager.unregisterListener(this@MainActivity)
                         restoreCameraScreen()
                         setRecordingUi(false)
+                        val wasParkingEvent = sessionParkingEvent
+                        sessionParkingEvent = false
+                        sessionAutoStarted = false
+                        if (wasParkingEvent && parkingGuardActive) {
+                            // Återgå till vakt efter parkeringseventet.
+                            sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                                sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_UI)
+                            }
+                            statusText.text = "🅿 PARKERINGSVAKT PÅ"
+                        }
+                        refreshGuardService()
                     }
                     if (!event.hasError()) lastVideoUri = event.outputResults.outputUri
                     statusText.text = when {
@@ -1149,6 +1418,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         sessionActive = false
         restartAfterFinalize = false
         cancelSegmentTimer()
+        cancelParkingStopTimer()
         cancelIncidentCountdown()
         sensorManager.unregisterListener(this)
         recording?.stop()
@@ -1193,6 +1463,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         segmentStore.lock(previousSegmentUri)
         incidentStopAt = SystemClock.elapsedRealtime() + 10_000L
         Toast.makeText(this, "Kraftigt ryck – segment låst 🔒 Videon avslutas om 10 sekunder", Toast.LENGTH_LONG).show()
+        RecordingService.start(this, "🔒 Incident – segment låst, stoppar om 10 s")
         val tick = object : Runnable {
             override fun run() {
                 if (recording == null) { cancelIncidentCountdown(); return }
@@ -1212,30 +1483,51 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_ACCELEROMETER || recording == null) return
+        if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+        if (recording == null && !parkingGuardActive) return
         val now = SystemClock.elapsedRealtime()
         val magnitude = kotlin.math.sqrt(event.values[0] * event.values[0] + event.values[1] * event.values[1] + event.values[2] * event.values[2])
-        if (magnitude < 3.0f) freeFallTimestamp = now
-        val change = kotlin.math.abs(magnitude - lastAccelerationMagnitude)
-        lastAccelerationMagnitude = magnitude
-        // Ett ordentligt ryck krävs: cirka 3,5 g med snabb förändring, bekräftat av
-        // ännu ett högt värde inom 250 ms så att en enstaka stöt mot telefonen inte
-        // räcker. En mycket kraftig smäll (cirka 4,6 g) utlöser direkt.
-        val severeImpact = magnitude >= 45f && change >= 30f
-        val strongJerk = magnitude >= 34f && change >= 24f
-        val impactAfterFall = freeFallTimestamp > 0L && now - freeFallTimestamp in 0L..1800L && magnitude >= 38f
-        val candidateAge = now - incidentCandidateTimestamp
-        val confirmed = incidentCandidateTimestamp > 0L && candidateAge in 1L..250L && magnitude >= 28f
-        if (strongJerk || impactAfterFall) {
-            if (incidentCandidateTimestamp == 0L || candidateAge > 250L) incidentCandidateTimestamp = now
-        } else if (candidateAge > 250L) {
-            incidentCandidateTimestamp = 0L
+        // Samma tröskel i inspelning och parkeringsvakt: ordentligt ryck krävs.
+        if (!incidentDetector.onMagnitude(magnitude, now)) return
+        if (recording != null) {
+            if (sessionParkingEvent) {
+                // Nytt ryck under parkeringsevent: förläng inspelningen.
+                scheduleParkingStop()
+                statusText.text = "🅿 Nytt ryck – förlänger inspelningen"
+            } else {
+                startIncidentCountdown()
+            }
+        } else if (parkingGuardActive) {
+            startParkingEventRecording()
         }
-        if ((severeImpact || confirmed) && now - lastIncidentTimestamp > 20_000L) {
-            lastIncidentTimestamp = now
-            incidentCandidateTimestamp = 0L
-            startIncidentCountdown()
+    }
+
+    /** Parkeringsevent: starta inspelning, lås segmentet, stoppa efter 30 s utan nytt ryck. */
+    private fun startParkingEventRecording() {
+        val time = java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date())
+        lastParkingEventText = "Ryck registrerat kl. $time – segment låst 🔒"
+        Toast.makeText(this, "🅿 Kraftigt ryck – spelar in och låser segmentet", Toast.LENGTH_LONG).show()
+        currentSegmentLocked = true
+        startRecording(autoStarted = false, parkingEvent = true)
+        // startSegment nollställer låset för nya segment; sätt det igen för detta.
+        currentSegmentLocked = true
+        scheduleParkingStop()
+        refreshGuardService()
+    }
+
+    private fun scheduleParkingStop() {
+        cancelParkingStopTimer()
+        val timer = Runnable {
+            parkingStopTimer = null
+            if (sessionParkingEvent && (sessionActive || recording != null)) stopRecording()
         }
+        parkingStopTimer = timer
+        incidentHandler.postDelayed(timer, ParkingLogic.EVENT_RECORD_MS)
+    }
+
+    private fun cancelParkingStopTimer() {
+        parkingStopTimer?.let(incidentHandler::removeCallbacks)
+        parkingStopTimer = null
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -1252,7 +1544,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
         cancelSegmentTimer()
         cancelIncidentCountdown()
+        cancelParkingStopTimer()
+        runCatching { unregisterReceiver(chargingReceiver) }
         speedLimitFetcher.shutdown()
+        speedCameraFetcher.shutdown()
         toneGenerator?.release()
         toneGenerator = null
         sensorManager.unregisterListener(this)
