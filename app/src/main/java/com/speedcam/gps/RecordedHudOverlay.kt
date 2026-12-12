@@ -17,6 +17,8 @@ import kotlin.math.min
 class RecordedHudOverlay(
     private val samples: List<SpeedCamHudSample>,
     private val roadMap: Bitmap?,
+    private val triggerLabel: String = RecordingTrigger.MANUAL.label,
+    private val startedWallMs: Long = 0L,
 ) : CanvasOverlay(true) {
     private val settings = StaticOverlaySettings.Builder()
         .setBackgroundFrameAnchor(0f, 0f)
@@ -63,7 +65,7 @@ class RecordedHudOverlay(
         val shortSide = min(frameWidth, frameHeight)
         val margin = max(8f, shortSide * 0.025f)
         val panelWidth = min(frameWidth - margin * 2f, max(frameWidth * 0.72f, shortSide * 1.75f))
-        val panelHeight = min(frameHeight * 0.19f, shortSide * 0.44f)
+        val panelHeight = min(frameHeight * 0.23f, shortSide * 0.52f)
         if (panelWidth <= 0f || panelHeight <= 0f) return
 
         val left = margin
@@ -82,19 +84,30 @@ class RecordedHudOverlay(
         val sample = HudSampleLookup.sampleAt(samples, presentationTimeUs / 1000L)
         val speed = sample?.takeUnless { it.speedKmh.isNaN() }
             ?.let { String.format(Locale.US, "%.0f km/h", it.speedKmh) } ?: "-- km/h"
+        // Ärlig GPS-status även när position saknas helt (t.ex. parkering
+        // inomhus): HUD:n bränns alltid in, med GPS SÖKER i stället för tomt.
         val coordinates = sample?.let {
             String.format(Locale.US, "GPS %.4f, %.4f", it.latitude, it.longitude)
-        } ?: "GPS väntar på position"
+        } ?: "GPS SÖKER"
         val gForce = sample?.let { String.format(Locale.US, "G  %.2f", it.gForce) } ?: "G  --"
+        val stamp = if (startedWallMs > 0L) {
+            val time = java.text.SimpleDateFormat("d MMM HH:mm:ss", Locale.getDefault())
+                .format(java.util.Date(startedWallMs + presentationTimeUs / 1000L))
+            "$time · $triggerLabel"
+        } else {
+            triggerLabel
+        }
 
         textPaint.textSize = max(16f, min(80f, shortSide * 0.078f))
         fitText(textPaint, speed, availableWidth, max(14f, shortSide * 0.052f))
         secondaryPaint.textSize = max(10f, min(34f, shortSide * 0.030f))
         fitText(secondaryPaint, coordinates, availableWidth, max(9f, shortSide * 0.023f))
         fitText(secondaryPaint, gForce, availableWidth, max(9f, shortSide * 0.023f))
-        canvas.drawText(speed, textLeft, top + panelHeight * 0.43f, textPaint)
-        canvas.drawText(coordinates, textLeft, top + panelHeight * 0.68f, secondaryPaint)
-        canvas.drawText(gForce, textLeft, top + panelHeight * 0.87f, secondaryPaint)
+        fitText(secondaryPaint, stamp, availableWidth, max(9f, shortSide * 0.023f))
+        canvas.drawText(speed, textLeft, top + panelHeight * 0.36f, textPaint)
+        canvas.drawText(coordinates, textLeft, top + panelHeight * 0.58f, secondaryPaint)
+        canvas.drawText(gForce, textLeft, top + panelHeight * 0.76f, secondaryPaint)
+        canvas.drawText(stamp, textLeft, top + panelHeight * 0.93f, secondaryPaint)
     }
 
     /**
