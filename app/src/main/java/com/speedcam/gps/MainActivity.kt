@@ -159,7 +159,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val chargingReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_POWER_CONNECTED &&
-                videoPrefs().getBoolean("autostart_charge", false) &&
+                videoPrefs().getBoolean(SettingsLogic.KEY_AUTOSTART_CHARGE, SettingsLogic.DEFAULT_AUTOSTART_CHARGE) &&
                 !sessionActive && recording == null && !parkingGuardActive
             ) {
                 statusText.text = "Laddning ansluten – autostartar"
@@ -179,11 +179,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      private val callback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             val loc = result.lastLocation ?: return
-            val kmh = if (loc.hasSpeed()) (loc.speed * 3.6).coerceAtLeast(0.0) else null
+            val kmh = CsvLogic.speedKmh(if (loc.hasSpeed()) loc.speed else null)
             currentKmh = kmh
             lastLocationElapsedMs = SystemClock.elapsedRealtime()
             speedLimitFetcher.update(loc.latitude, loc.longitude)
-            speedCameraFetcher.update(loc.latitude, loc.longitude)
+            if (videoPrefs().getBoolean(SettingsLogic.KEY_CAMERA_WARNING, SettingsLogic.DEFAULT_CAMERA_WARNING)) {
+                speedCameraFetcher.update(loc.latitude, loc.longitude)
+            }
             maybeWarnSpeed(kmh)
             evaluateGuard(loc, kmh)
             evaluateSpeedCamera(loc, kmh)
@@ -191,8 +193,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             if (::miniMap.isInitialized) miniMap.update(loc.latitude, loc.longitude, if (loc.hasBearing()) loc.bearing else null)
             if (recording != null) {
                  val elapsed = SystemClock.elapsedRealtime() - startElapsed
-                val speedField = kmh?.let { String.format(Locale.US, "%.2f", it) } ?: ""
-                locationSamples.add("$elapsed,${loc.time},${loc.latitude},${loc.longitude},$speedField,${loc.accuracy}")
+locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.longitude, kmh, loc.accuracy))
                 val g = if (::gForceView.isInitialized) gForceView.currentMagnitudeG else 0f
                 hudSamples.add(SpeedCamHudSample(elapsed, loc.latitude, loc.longitude, kmh ?: Double.NaN, g))
             }
@@ -511,12 +512,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val prefs = videoPrefs()
         val keepOriginal = android.widget.CheckBox(this).apply {
             text = "Behåll originalvideo efter export"
-            isChecked = prefs.getBoolean("keep_original", true)
+            isChecked = prefs.getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
             textSize = 16f
         }
         val burnHud = android.widget.CheckBox(this).apply {
             text = "Bränn in GPS-HUD i exporterad video"
-            isChecked = prefs.getBoolean("burn_hud", true)
+            isChecked = prefs.getBoolean(SettingsLogic.KEY_BURN_HUD, SettingsLogic.DEFAULT_BURN_HUD)
             textSize = 16f
         }
         val note = TextView(this).apply {
@@ -539,8 +540,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .setNegativeButton("Avbryt", null)
             .setPositiveButton("Spara") { _, _ ->
                 prefs.edit()
-                    .putBoolean("keep_original", keepOriginal.isChecked)
-                    .putBoolean("burn_hud", burnHud.isChecked)
+                    .putBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, keepOriginal.isChecked)
+                    .putBoolean(SettingsLogic.KEY_BURN_HUD, burnHud.isChecked)
                     .apply()
                 Toast.makeText(this, "Exportinställningar sparade", Toast.LENGTH_SHORT).show()
             }
@@ -556,15 +557,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val loopLabels = arrayOf("2 GB", "5 GB", "10 GB", "20 GB")
         val segmentSpinner = android.widget.Spinner(this).apply {
             adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, segmentLabels)
-            setSelection(segmentChoices.indexOf(prefs.getInt("segment_minutes", 3)).coerceAtLeast(0))
+            setSelection(segmentChoices.indexOf(SettingsLogic.segmentMinutes(prefs.getInt(SettingsLogic.KEY_SEGMENT_MINUTES, SettingsLogic.DEFAULT_SEGMENT_MINUTES))).coerceAtLeast(0))
         }
         val loopSpinner = android.widget.Spinner(this).apply {
             adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, loopLabels)
-            setSelection(loopChoices.indexOf(prefs.getInt("loop_limit_gb", 10)).coerceAtLeast(0))
+            setSelection(loopChoices.indexOf(prefs.getInt(SettingsLogic.KEY_LOOP_LIMIT_GB, SettingsLogic.DEFAULT_LOOP_LIMIT_GB).takeIf { it in loopChoices } ?: SettingsLogic.DEFAULT_LOOP_LIMIT_GB).coerceAtLeast(0))
         }
         val warningCheck = android.widget.CheckBox(this).apply {
             text = "Varna vid hastighetsöverträdelse (ljud + färg)"
-            isChecked = prefs.getBoolean("speed_warning", true)
+            isChecked = prefs.getBoolean(SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING)
             textSize = 16f
         }
         val note = TextView(this).apply {
@@ -592,9 +593,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .setNegativeButton("Avbryt", null)
             .setPositiveButton("Spara") { _, _ ->
                 prefs.edit()
-                    .putInt("segment_minutes", segmentChoices[segmentSpinner.selectedItemPosition])
-                    .putInt("loop_limit_gb", loopChoices[loopSpinner.selectedItemPosition])
-                    .putBoolean("speed_warning", warningCheck.isChecked)
+                    .putInt(SettingsLogic.KEY_SEGMENT_MINUTES, segmentChoices[segmentSpinner.selectedItemPosition])
+                    .putInt(SettingsLogic.KEY_LOOP_LIMIT_GB, loopChoices[loopSpinner.selectedItemPosition])
+                    .putBoolean(SettingsLogic.KEY_SPEED_WARNING, warningCheck.isChecked)
                     .apply()
                 Toast.makeText(this, "Dashcam-inställningar sparade", Toast.LENGTH_SHORT).show()
                 updateHud()
@@ -640,10 +641,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .setNegativeButton("Avbryt", null)
             .setPositiveButton("Spara") { _, _ ->
                 prefs.edit()
-                    .putBoolean("autostart_drive", autostartDrive.isChecked)
-                    .putBoolean("autostart_charge", autostartCharge.isChecked)
-                    .putBoolean("parking_mode", parking.isChecked)
-                    .putBoolean("camera_warning", cameraWarning.isChecked)
+                    .putBoolean(SettingsLogic.KEY_AUTOSTART_DRIVE, autostartDrive.isChecked)
+                    .putBoolean(SettingsLogic.KEY_AUTOSTART_CHARGE, autostartCharge.isChecked)
+                    .putBoolean(SettingsLogic.KEY_PARKING_MODE, parking.isChecked)
+                    .putBoolean(SettingsLogic.KEY_CAMERA_WARNING, cameraWarning.isChecked)
                     .apply()
                 if (!parking.isChecked && parkingGuardActive && recording == null) stopParkingGuard()
                 refreshGuardService()
@@ -655,9 +656,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun guardFeaturesEnabled(): Boolean {
         val prefs = videoPrefs()
-        return prefs.getBoolean("autostart_drive", false) ||
-            prefs.getBoolean("autostart_charge", false) ||
-            prefs.getBoolean("parking_mode", false)
+        return prefs.getBoolean(SettingsLogic.KEY_AUTOSTART_DRIVE, SettingsLogic.DEFAULT_AUTOSTART_DRIVE) ||
+            prefs.getBoolean(SettingsLogic.KEY_AUTOSTART_CHARGE, SettingsLogic.DEFAULT_AUTOSTART_CHARGE) ||
+            prefs.getBoolean(SettingsLogic.KEY_PARKING_MODE, SettingsLogic.DEFAULT_PARKING_MODE)
     }
 
     /** Håller foreground service igång så länge inspelning eller vakt pågår. */
@@ -685,7 +686,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             nowElapsedMs = now,
             recording = sessionActive || recording != null,
             autoStarted = sessionAutoStarted,
-            autostartDriveEnabled = prefs.getBoolean("autostart_drive", false),
+            autostartDriveEnabled = prefs.getBoolean(SettingsLogic.KEY_AUTOSTART_DRIVE, SettingsLogic.DEFAULT_AUTOSTART_DRIVE),
             drivingSinceElapsedMs = drivingSinceElapsedMs,
             stillSinceElapsedMs = stillSinceElapsedMs,
         )
@@ -706,7 +707,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             stopParkingGuard()
             statusText.text = "Körning igen – vakten av"
         } else if (ParkingLogic.shouldAutoGuard(
-                parkingEnabled = prefs.getBoolean("parking_mode", false),
+                parkingEnabled = prefs.getBoolean(SettingsLogic.KEY_PARKING_MODE, SettingsLogic.DEFAULT_PARKING_MODE),
                 recording = sessionActive || recording != null,
                 guardActive = parkingGuardActive,
                 stillSinceElapsedMs = stillSinceElapsedMs,
@@ -754,7 +755,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (!::cameraBanner.isInitialized) return
         val now = SystemClock.elapsedRealtime()
         val gpsFresh = GpsStatusLogic.state(lastLocationElapsedMs, now, kmh != null) == GpsStatusLogic.State.LIVE
-        val enabled = videoPrefs().getBoolean("camera_warning", true)
+        val enabled = videoPrefs().getBoolean(SettingsLogic.KEY_CAMERA_WARNING, SettingsLogic.DEFAULT_CAMERA_WARNING)
         if (!enabled || !SpeedCameraLogic.isDataFresh(camerasFetchedElapsedMs, now, gpsFresh)) {
             cameraBanner.visibility = View.GONE
             return
@@ -796,7 +797,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val limit = currentSpeedLimitKmh.takeIf {
             SpeedLimitLogic.isLimitFresh(speedLimitFetchedElapsedMs, now, gpsFresh)
         }
-        val enabled = videoPrefs().getBoolean("speed_warning", true)
+        val enabled = videoPrefs().getBoolean(SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING)
         if (SpeedLimitLogic.shouldWarn(kmh, limit, enabled, lastSpeedWarningElapsedMs, now)) {
             lastSpeedWarningElapsedMs = now
             runCatching {
@@ -839,7 +840,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (::speedLimitText.isInitialized) {
             speedLimitText.text = limit?.toString() ?: "--"
         }
-        val overLimit = videoPrefs().getBoolean("speed_warning", true) &&
+        if (::cameraBanner.isInitialized && gpsState != GpsStatusLogic.State.LIVE) {
+            cameraBanner.visibility = View.GONE
+        }
+        val overLimit = videoPrefs().getBoolean(SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING) &&
             SpeedLimitLogic.isOverLimit(currentKmh, limit)
         speedText.setTextColor(if (overLimit) Color.parseColor("#FF5252") else Color.WHITE)
     }
@@ -970,11 +974,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .show()
     }
 
-    private fun videoPrefs() = getSharedPreferences("video_settings", MODE_PRIVATE)
+    private fun videoPrefs() = getSharedPreferences(SettingsLogic.PREFS_NAME, MODE_PRIVATE)
 
     private fun showVideoQualitySettings() {
         val isHd = videoPrefs().getString("recording_quality", "fhd") == "hd"
-        val useHevc = videoPrefs().getBoolean("use_hevc", true)
+        val useHevc = videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
         val choices = arrayOf(
             "720p + H.265 – minsta fil",
             "1080p + H.265 – mindre fil",
@@ -997,7 +1001,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .setSingleChoiceItems(choices, selected) { dialog, choice ->
                 videoPrefs().edit()
                     .putString("recording_quality", if (choice == 0) "hd" else "fhd")
-                    .putBoolean("use_hevc", choice != 2)
+                    .putBoolean(SettingsLogic.KEY_USE_HEVC, choice != 2)
                     .apply()
                 dialog.dismiss()
                 if (recording == null) bindCamera()
@@ -1121,8 +1125,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (sessionActive || recording != null) return
         sessionAutoStarted = autoStarted
         sessionParkingEvent = parkingEvent
-        sessionSegmentMinutes = videoPrefs().getInt("segment_minutes", 3)
-        sessionLoopLimitBytes = videoPrefs().getInt("loop_limit_gb", 10).toLong() * 1024L * 1024L * 1024L
+        sessionSegmentMinutes = SettingsLogic.segmentMinutes(
+            videoPrefs().getInt(SettingsLogic.KEY_SEGMENT_MINUTES, SettingsLogic.DEFAULT_SEGMENT_MINUTES))
+        sessionLoopLimitBytes = SettingsLogic.loopLimitBytes(
+            videoPrefs().getInt(SettingsLogic.KEY_LOOP_LIMIT_GB, SettingsLogic.DEFAULT_LOOP_LIMIT_GB))
         sessionActive = true
         segmentIndex = 0
         previousSegmentUri = null
@@ -1134,8 +1140,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun startSegment() {
         val capture = videoCapture ?: run { sessionActive = false; return }
         val stabilization = RecordingStabilizer.get(this)
-        val burnHud = videoPrefs().getBoolean("burn_hud", true)
-        val keepOriginal = videoPrefs().getBoolean("keep_original", true)
+        val burnHud = videoPrefs().getBoolean(SettingsLogic.KEY_BURN_HUD, SettingsLogic.DEFAULT_BURN_HUD)
+        val keepOriginal = videoPrefs().getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
         segmentIndex++
         currentSegmentLocked = false
         val values = ContentValues().apply { put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_${System.currentTimeMillis()}.mp4"); put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS") }
@@ -1144,7 +1150,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) pending = pending.withAudioEnabled()
         locationSamples.clear()
         hudSamples.clear()
-        locationSamples.add("elapsed_ms,utc_ms,latitude,longitude,speed_kmh,accuracy_m")
+        locationSamples.add(CsvLogic.HEADER)
         startElapsed = SystemClock.elapsedRealtime()
         startFrontSegment(stabilization)
         recording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
@@ -1197,18 +1203,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         segmentStore.register(sourceUri, locked = locked)
                         if (!locked) previousSegmentUri = sourceUri
                         segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(sourceUri.toString()))
-                        if (!burnHud && stabilization == RecordingStabilizer.Strength.OFF) {
+                        if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF)) {
                             if (!restart) statusText.text = "Video sparad utan omkodning"
                         } else {
                             val samples = hudSamples.toList()
-                            val useHevc = videoPrefs().getBoolean("use_hevc", true)
+                            val useHevc = videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
                             // Rutt ritas från samplena i exporten; ingen kart-stillbild behövs.
                             stabilizer.enqueue(sourceUri, stabilization, samples, null, useHevc, includeHud = burnHud) { uri, message ->
                                 if (!isDestroyed) {
                                     if (uri != null && isReadableNonEmpty(uri)) {
-                                        segmentStore.register(uri, locked = locked)
+                                        // Incident kan ha låst originalet medan exporten pågick:
+                                        // exportkopian ska då också vara låst.
+                                        val lockedNow = locked || segmentStore.isLocked(sourceUri)
+                                        segmentStore.register(uri, locked = lockedNow)
                                         if (lastVideoUri == sourceUri) lastVideoUri = uri
-                                        if (!keepOriginal) {
+                                        if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
                                             contentResolver.delete(sourceUri, null, null)
                                             segmentStore.remove(sourceUri)
                                         }
@@ -1253,7 +1262,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(frontUri.toString()))
                             stabilizer.enqueue(frontUri, stabilization) { uri, message ->
                                 if (uri != null && isReadableNonEmpty(uri)) {
-                                    segmentStore.register(uri, locked = locked)
+                                    segmentStore.register(uri, locked = locked || segmentStore.isLocked(frontUri))
                                     segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(uri.toString()))
                                 }
                                 if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -1556,6 +1565,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         frontRecording?.stop()
         locationClient.removeLocationUpdates(callback)
         if (::miniMap.isInitialized) miniMap.shutdown()
+        RecordingService.stop(this)
         super.onDestroy()
     }
 }
