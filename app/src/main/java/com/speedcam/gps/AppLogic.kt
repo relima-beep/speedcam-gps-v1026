@@ -18,10 +18,46 @@ data class SpeedCamHudSample(
     val gForce: Float,
 )
 
+/**
+ * Vad som startade en inspelning. Märks i den inbrända HUD:n och i filnamnet
+ * så automatiska/sensorstartade filmer går att känna igen i efterhand.
+ */
+enum class RecordingTrigger(val label: String, val fileTag: String) {
+    MANUAL("MANUELL", "MANUELL"),
+    AUTOSTART("AUTOSTART", "AUTOSTART"),
+    PARKING("PARKERING", "PARKERING"),
+    INCIDENT("INCIDENT", "INCIDENT"),
+}
+
+object TriggerLogic {
+    /** Startorsak utifrån sessionens flaggor; parkering väger tyngst. */
+    fun fromFlags(autoStarted: Boolean, parkingEvent: Boolean): RecordingTrigger = when {
+        parkingEvent -> RecordingTrigger.PARKING
+        autoStarted -> RecordingTrigger.AUTOSTART
+        else -> RecordingTrigger.MANUAL
+    }
+
+    /**
+     * Ett kraftigt ryck under inspelning uppgraderar segmentets märkning till
+     * INCIDENT – utom parkeringsevent, som redan är sensorstartade och låsta.
+     */
+    fun upgradedForIncident(current: RecordingTrigger): RecordingTrigger =
+        if (current == RecordingTrigger.PARKING) current else RecordingTrigger.INCIDENT
+}
+
 object ExportLogic {
     /** Omkodning behövs bara om HUD ska brännas in eller stabilisering är på. */
     fun shouldExport(burnHud: Boolean, stabilizationOff: Boolean): Boolean =
         burnHud || !stabilizationOff
+
+    /**
+     * Samma exportbeslut oavsett startorsak: automatiskt och sensorstartade
+     * inspelningar (autostart, parkering, incident) får exakt samma inbränning
+     * som manuella, enligt användarens inställningar. Ingen startorsak får
+     * tyst hoppa över exporten.
+     */
+    fun shouldExport(burnHud: Boolean, stabilizationOff: Boolean, trigger: RecordingTrigger): Boolean =
+        shouldExport(burnHud, stabilizationOff)
 
     /**
      * Originalet får bara tas bort när användaren uttryckligen stängt av
@@ -133,5 +169,43 @@ object FetchGateLogic {
         if (ageMs < minIntervalMs) return false
         if (movedMeters > moveThresholdMeters) return true
         return ageMs > refreshAfterMs && movedMeters > refreshMoveMeters
+    }
+}
+
+/** Ren logik för miniatyrbilder i filmlistan. */
+object ThumbnailLogic {
+    /** Cache-nyckel per film och storlek; olika storlekar cachas separat. */
+    fun cacheKey(uri: String, widthPx: Int, heightPx: Int): String =
+        "$uri@${widthPx.coerceAtLeast(1)}x${heightPx.coerceAtLeast(1)}"
+
+    /**
+     * Tidpunkt för miniatyrbildrutan: en sekund in i filmen, men aldrig förbi
+     * mitten på korta klipp. Okänd längd ger första bildrutan.
+     */
+    fun frameTimeUs(durationMs: Long): Long {
+        if (durationMs <= 0L) return 0L
+        val targetMs = minOf(1_000L, durationMs / 2L)
+        return targetMs * 1_000L
+    }
+}
+
+/** Märkning som visas på/bredvid miniatyren i filmlistan. */
+object VideoLabelLogic {
+    /**
+     * Bygger en kort märkning utifrån filnamn och låsstatus, t.ex.
+     * "🔒 LÅST · PARKERING · HUD". Null när inget särskilt gäller.
+     */
+    fun badge(fileName: String, locked: Boolean): String? {
+        val name = fileName.uppercase(Locale.US)
+        val parts = mutableListOf<String>()
+        if (locked) parts += "🔒 LÅST"
+        when {
+            "PARKERING" in name -> parts += "🅿 PARKERING"
+            "INCIDENT" in name -> parts += "⚠ INCIDENT"
+            "AUTOSTART" in name -> parts += "▶ AUTOSTART"
+        }
+        if ("SELFIE" in name) parts += "🤳 FRONT"
+        if ("EDITED" in name) parts += "HUD"
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
     }
 }
