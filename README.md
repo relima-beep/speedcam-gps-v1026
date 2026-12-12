@@ -1,0 +1,56 @@
+# SpeedCam GPS
+
+Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
+
+Aktuell version: **10.26-trygg-bas** (`versionCode 34`)  
+Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
+
+## Funktioner
+
+- CameraX-video med val av kamera/fysiskt objektiv
+- Samtidig front- och bakkamera på telefoner som stöder concurrent camera; frontvideon sparas som separat fil
+- Live-HUD med GPS-hastighet och tydlig status för sökande/gammal GPS
+- G-kraftsmätare
+- Vägminikarta med data från OpenStreetMap via Overpass
+- GPS-telemetri som CSV i `Download/SpeedCamGPS`
+- Video i `Movies/SpeedCamGPS`
+- Valbar inbränd HUD och translationsbaserad stabilisering vid export via Media3
+- Originalvideon behålls som standard efter export
+
+## Viktigt om export
+
+Inställningen **Originalvideo och HUD-export** styr:
+
+- **Behåll originalvideo efter export** – på som standard. Stängs den av tas originalet bort först efter lyckad och verifierad export.
+- **Bränn in GPS-HUD** – på som standard. Om både HUD och stabilisering är av kodas bakvideon inte om alls.
+
+Exakta koordinater kan finnas inbrända i exporterad video och i CSV-filen. Tänk på det före delning.
+
+Minikartan hämtar vägdata från externa OpenStreetMap/Overpass-servrar och skickar då aktuell position dit. Kartan hämtas vid relevant förflyttning, inte löpande när telefonen står stilla.
+
+## Bygga
+
+Krav: JDK 17, Android SDK 35 och Gradle 8.9.
+
+```bash
+gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+```
+
+Debug-APK:n hamnar i `app/build/outputs/apk/debug/app-debug.apk`.
+
+GitHub Actions-flödet `.github/workflows/build-apk.yml` kör enhetstester och bygger debug-APK.
+
+## Projektstruktur
+
+Den aktuella koden finns i `app/src/main/java/com/speedcam/gps/`. Äldre dubbletter, ändringszippar och test-APK:er från v10.25-arkivet ingår medvetet inte i det här rena projektet.
+
+`EffectStudio.kt`, `ChallengeEngine.kt` och `SpeedOverlay.kt` finns kvar som förberedda/experimentella delar men är ännu inte inkopplade i huvudgränssnittet. Livestreaminställningarna sparar bara plattform/serveradress; själva sändningen är inte implementerad.
+
+## Testchecklista för v10.26
+
+- [ ] Spela in 30 sekunder med standardinställningar: original och export finns båda kvar.
+- [ ] Stäng av HUD och stabilisering: ingen omkodning, filen är klar direkt.
+- [ ] Stäng av ”Behåll originalvideo”: originalet tas bort först efter lyckad export.
+- [ ] Testa GPS inomhus/flygplansläge: HUD visar GPS SÖKER eller GPS GAMMAL, inte gammal hastighet.
+- [ ] Testa enkel- och dubbelkamera samt att ljud finns i exporten.
+- [ ] Testa minikartan stillastående och under förflyttning.
