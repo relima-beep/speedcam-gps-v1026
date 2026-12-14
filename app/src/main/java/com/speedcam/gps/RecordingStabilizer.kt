@@ -87,10 +87,16 @@ object RecordingStabilizer {
             }
             Point((2*z*(x/n-p.x)/W).coerceIn(-limit,limit), (-2*z*(y/n-p.y)/H).coerceIn(-limit,limit))
         }
+        // Extra mjukning (3-tap) så korrigeringen inte rycker mellan bildrutor.
+        val smoothed = corrections.mapIndexed { i, c ->
+            val prev = corrections[max(0, i - 1)]
+            val next = corrections[min(corrections.lastIndex, i + 1)]
+            Point((prev.x + 2f * c.x + next.x) / 4f, (prev.y + 2f * c.y + next.y) / 4f)
+        }
         return MatrixTransformation { us ->
-            val pos = (us.toDouble()/STEP).coerceIn(0.0,corrections.lastIndex.toDouble())
-            val i = pos.toInt(); val j = min(i+1,corrections.lastIndex); val f=(pos-i).toFloat()
-            val a=corrections[i]; val b=corrections[j]
+            val pos = (us.toDouble()/STEP).coerceIn(0.0,smoothed.lastIndex.toDouble())
+            val i = pos.toInt(); val j = min(i+1,smoothed.lastIndex); val f=(pos-i).toFloat()
+            val a=smoothed[i]; val b=smoothed[j]
             Matrix().apply { setScale(z,z); postTranslate(a.x+(b.x-a.x)*f,a.y+(b.y-a.y)*f) }
         }
     }
