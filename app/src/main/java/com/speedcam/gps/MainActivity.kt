@@ -77,7 +77,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val physical: Boolean,
         val label: String,
         val focalEquivalentMm: Float,
-    )
+        val hasOis: Boolean = false,
+        val hasEis: Boolean = false,
+    ) {
+        fun candidate() = LensCandidate(
+            cameraId, logicalCameraId,
+            facing == CameraSelector.LENS_FACING_BACK, physical,
+            focalEquivalentMm, hasOis, hasEis,
+        )
+    }
+
+    /** Extralins som spelar in parallellt i läget "Alla linser" (v10.31). */
+    private class ExtraLensCapture(
+        val lens: CameraLens,
+        val tag: String,
+        val capture: VideoCapture<Recorder>,
+    ) {
+        var recording: Recording? = null
+    }
 
     private lateinit var previewView: PreviewView
     private lateinit var selfiePreview: PreviewView
@@ -92,6 +109,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var selectedLensPhysical = false
     private var frontCapture: VideoCapture<Recorder>? = null
     private var frontRecording: Recording? = null
+    private var extraCaptures: List<ExtraLensCapture> = emptyList()
+    private var activeStabilizationLabel = "av"
+    private var allLensesRequested = false
     private var dualEnabled = true
     private var concurrentSupported = false
     private lateinit var speedText: TextView
@@ -124,6 +144,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var sessionActive = false
     private var segmentIndex = 0
     private var sessionSegmentMinutes = 3
+    private var sessionSegmentMs = 180_000L
     private var sessionLoopLimitBytes = 10L * 1024 * 1024 * 1024
     private var restartAfterFinalize = false
     private var currentSegmentLocked = false
@@ -162,6 +183,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     // Vakt: autostart, parkeringsläge och fartkameror (v10.28).
     private val incidentDetector = IncidentDetector()
     private var sessionAutoStarted = false
+    private var sessionBuffer = false
+    private var bufferSaveActive = false
+    private lateinit var saveButton: Button
     private var sessionParkingEvent = false
     private var drivingSinceElapsedMs = 0L
     private var stillSinceElapsedMs = 0L
@@ -434,7 +458,14 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         }
         bottomPanel.addView(quickControls, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         val secondRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        saveButton = Button(this).apply {
+            text = "💾 SPARA"
+            isAllCaps = false
+            setOnClickListener { saveBufferEvent(incident = false) }
+        }
+        styleUtilityButton(saveButton)
         secondRow.addView(settingsButton, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) })
+        secondRow.addView(saveButton, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) })
         secondRow.addView(parkingButton, LinearLayout.LayoutParams(0, dp(42), 1f))
         bottomPanel.addView(secondRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         bottomPanel.addView(recordButton, LinearLayout.LayoutParams(-1, dp(54)))
@@ -477,7 +508,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     }
 
     private fun setRecordingUi(active: Boolean) {
-        recordButton.text = if (active) "STOPPA INSPELNING" else "STARTA INSPELNING"
+        recordButton.text = when { active && sessionBuffer -> "STOPPA BUFFERT"; active -> "STOPPA INSPELNING"; bufferModeEnabled() -> "STARTA BUFFERT (2 MIN)"; else -> "STARTA INSPELNING" }
         recordButton.background = rounded(
             Color.parseColor(if (active) "#8D2431" else "#D8323F"),
             dp(18).toFloat()
@@ -506,7 +537,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     private fun showSettingsMenu() {
         val options = arrayOf(
             "Videokvalitet och filstorlek",
-            "Digital stabilisering för inspelning",
+            "Kamera: stabilisering, linser och kvalitet",
             "Originalvideo och HUD-export",
             "Dashcam: segment, loop och hastighetsvarning",
             "Vakt: autostart, parkering och fartkameror",
@@ -519,7 +550,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         AlertDialog.Builder(this).setTitle("Inställningar")
             .setItems(options) { _, index -> when (index) {
                 0 -> showVideoQualitySettings()
-                1 -> RecordingStabilizer.showSettings(this)
+                1 -> showCameraSettings()
                 2 -> showExportSettings()
                 3 -> showDashcamSettings()
                 4 -> showGuardSettings()
@@ -591,8 +622,17 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             isChecked = prefs.getBoolean(SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING)
             textSize = 16f
         }
+        val bufferCheck = android.widget.CheckBox(this).apply {
+            text = "Buffertinspelning 2 min (raderar automatiskt om inget händer)"
+            isChecked = prefs.getBoolean("buffer_mode", true)
+            textSize = 16f
+        }
         val note = TextView(this).apply {
-            text = "Segment spelas in i följd utan avbrott i sessionen. När loop-gränsen nås " +
+            text = "Buffertläget spelar in kontinuerligt i 30-sekunderssegment och raderar " +
+                "buffertsegment äldre än 2 minuter. Vid ordentligt ryck eller tryck på SPARA " +
+                "låses upp till 2 minuter före plus 10 sekunder efter, och bufferten fortsätter. " +
+                "Manuell inspelning utan buffert stoppas aldrig automatiskt av ett ryck. " +
+                "Segment spelas in i följd utan avbrott i sessionen. När loop-gränsen nås " +
                 "raderas äldsta olåsta segment som appen själv spelat in. Segment vid ett " +
                 "kraftigt ryck låses och raderas aldrig automatiskt. Hastighetsgränsen " +
                 "hämtas från OpenStreetMap och kan saknas eller vara fel på vissa vägar."
@@ -608,6 +648,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             addView(TextView(this@MainActivity).apply { text = "Loop-gräns för inspelningar" })
             addView(loopSpinner)
             addView(warningCheck)
+            addView(bufferCheck)
             addView(note)
         }
         AlertDialog.Builder(this)
@@ -619,6 +660,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     .putInt(SettingsLogic.KEY_SEGMENT_MINUTES, segmentChoices[segmentSpinner.selectedItemPosition])
                     .putInt(SettingsLogic.KEY_LOOP_LIMIT_GB, loopChoices[loopSpinner.selectedItemPosition])
                     .putBoolean(SettingsLogic.KEY_SPEED_WARNING, warningCheck.isChecked)
+                    .putBoolean("buffer_mode", bufferCheck.isChecked)
                     .apply()
                 Toast.makeText(this, "Dashcam-inställningar sparade", Toast.LENGTH_SHORT).show()
                 updateHud()
@@ -872,7 +914,88 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             SpeedLimitLogic.isOverLimit(currentKmh, limit)
         speedText.setTextColor(if (overLimit) Color.parseColor("#FF5252") else Color.WHITE)
     }
-    private fun makeVideoCapture(cameraInfo: androidx.camera.core.CameraInfo): Pair<Preview, VideoCapture<Recorder>> {
+    private fun stabilizationMode(): StabilizationMode =
+        StabilizationMode.fromPref(videoPrefs().getInt("stabilization_mode", 2))
+
+    private fun lensMode(): LensMode =
+        LensMode.fromPref(videoPrefs().getInt("lens_mode", 0))
+
+    /** Digital exportstabilisering enligt valt läge (v10.31). */
+    private fun effectiveDigitalStrength(): RecordingStabilizer.Strength {
+        if (!StabilizationLogic.digitalExportEnabled(stabilizationMode())) {
+            return RecordingStabilizer.Strength.OFF
+        }
+        val chosen = RecordingStabilizer.get(this)
+        return if (chosen == RecordingStabilizer.Strength.OFF) {
+            RecordingStabilizer.Strength.MEDIUM
+        } else chosen
+    }
+
+    private fun showCameraSettings() {
+        val prefs = videoPrefs()
+        fun spinner(labels: Array<String>, selected: Int) = android.widget.Spinner(this).apply {
+            adapter = android.widget.ArrayAdapter(
+                this@MainActivity, android.R.layout.simple_spinner_dropdown_item, labels)
+            setSelection(selected.coerceIn(0, labels.lastIndex))
+        }
+        val stabilizationSpinner = spinner(
+            arrayOf("Av", "Hårdvara (OIS + elektronisk)", "Hårdvara + digital i export"),
+            stabilizationMode().ordinal)
+        val digitalSpinner = spinner(
+            arrayOf("Digital styrka: av (medel används)", "Digital styrka: låg",
+                "Digital styrka: medel", "Digital styrka: hög"),
+            RecordingStabilizer.get(this).ordinal)
+        val lensSpinner = spinner(
+            arrayOf("Vald lins", "Alla linser samtidigt (egna filer)", "Auto: bästa linsen"),
+            lensMode().ordinal)
+        val qualitySpinner = spinner(
+            arrayOf("Standard (enligt videokvalitet)", "Hög (1080p)", "Max (4K om telefonen klarar)"),
+            RecordingQualityLevel.fromPref(prefs.getInt("quality_level", 1)).ordinal)
+        val note = TextView(this).apply {
+            text = "Hårdvarustabilisering använder linsens optiska stabilisering (OIS) och " +
+                "elektronisk videostabilisering där telefonen stöder det; aktiv stabilisering " +
+                "visas i statusraden. Alla linser spelar in parallellt till egna filer med " +
+                "inbränd HUD när telefonen stöder kombinationen – linserna kan inte smältas " +
+                "till en enda bild i realtid. Stöds det inte används vald lins och det sägs " +
+                "tydligt i statusraden. Fler linser och 4K ger större filer och mer värme."
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(TextView(this@MainActivity).apply { text = "Stabilisering" })
+            addView(stabilizationSpinner)
+            addView(digitalSpinner)
+            addView(TextView(this@MainActivity).apply { text = "Linser" })
+            addView(lensSpinner)
+            addView(TextView(this@MainActivity).apply { text = "Bildkvalitet" })
+            addView(qualitySpinner)
+            addView(note)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Kamera: stabilisering, linser och kvalitet")
+            .setView(layout)
+            .setNegativeButton("Avbryt", null)
+            .setPositiveButton("Spara") { _, _ ->
+                prefs.edit()
+                    .putInt("stabilization_mode", stabilizationSpinner.selectedItemPosition)
+                    .putInt("lens_mode", lensSpinner.selectedItemPosition)
+                    .putInt("quality_level", qualitySpinner.selectedItemPosition)
+                    .apply()
+                getSharedPreferences("recording_stabilizer", MODE_PRIVATE).edit()
+                    .putInt("strength", digitalSpinner.selectedItemPosition).apply()
+                if (recording == null) bindCamera()
+                Toast.makeText(this, "Kamerainställningar sparade", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun makeVideoCapture(
+        cameraInfo: androidx.camera.core.CameraInfo,
+        isMain: Boolean = false,
+    ): Pair<Preview, VideoCapture<Recorder>> {
         val camera2Info = Camera2CameraInfo.from(cameraInfo)
         val videoModes = camera2Info.getCameraCharacteristic(
             CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
@@ -880,25 +1003,41 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         val opticalModes = camera2Info.getCameraCharacteristic(
             CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
         ) ?: intArrayOf()
+        // v10.31: hårdvarustabilisering PÅ där linsen stöder det (tidigare
+        // tvingades OIS/EIS av). Beslutet är ren logik och testat.
+        val stabilization = StabilizationLogic.decide(
+            stabilizationMode(), videoModes.toList(), opticalModes.toList())
+        if (isMain) activeStabilizationLabel = stabilization.label
         val previewBuilder = Preview.Builder()
-        val selectedQuality = if (videoPrefs().getString("recording_quality", "fhd") == "hd") Quality.HD else Quality.FHD
+        val legacyHd = videoPrefs().getString("recording_quality", "fhd") == "hd"
+        val qualityLevel = RecordingQualityLevel.fromPref(videoPrefs().getInt("quality_level", 1))
+        val (selectedQuality, fallbackFloor) = when (QualityLogic.targetLevel(qualityLevel, legacyHd)) {
+            0 -> Quality.HD to Quality.SD
+            2 -> Quality.UHD to Quality.FHD
+            else -> Quality.FHD to Quality.SD
+        }
         val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(selectedQuality, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
+            .setQualitySelector(QualitySelector.from(
+                selectedQuality, FallbackStrategy.lowerQualityOrHigherThan(fallbackFloor)))
             .build()
         val videoBuilder = VideoCapture.Builder(recorder)
         val previewInterop = Camera2Interop.Extender(previewBuilder)
         val videoInterop = Camera2Interop.Extender(videoBuilder)
-        if (videoModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
-            previewInterop.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-            videoInterop.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        if (videoModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) ||
+            videoModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
+            val eisMode = if (stabilization.eisOn) {
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            } else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            previewInterop.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eisMode)
+            videoInterop.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eisMode)
         }
-        if (opticalModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)) {
-            previewInterop.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
-            videoInterop.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+        if (opticalModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) ||
+            opticalModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+            val oisMode = if (stabilization.oisOn) {
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            } else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            previewInterop.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
+            videoInterop.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
         }
         return previewBuilder.build() to videoBuilder.build()
     }
@@ -923,13 +1062,21 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     val focal = physical?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.maxOrNull() ?: 0f
                     val sensorWidth = physical?.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
                     val equivalent = if (sensorWidth > 0f) focal * 36f / sensorWidth else focal
-                    candidates += CameraLens(physicalId, id, facing, true, "", equivalent)
+                    val ois = physical?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                        ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+                    val eis = physical?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                        ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                    candidates += CameraLens(physicalId, id, facing, true, "", equivalent, ois, eis)
                 }
             } else if (seen.add(facing to id)) {
                 val focal = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.maxOrNull() ?: 0f
                 val sensorWidth = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
                 val equivalent = if (sensorWidth > 0f) focal * 36f / sensorWidth else focal
-                candidates += CameraLens(id, id, facing, false, "", equivalent)
+                val ois = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                        ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+                val eis = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                candidates += CameraLens(id, id, facing, false, "", equivalent, ois, eis)
             }
         }
 
@@ -1049,11 +1196,24 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                 val savedId = prefs.getString("camera_id", null)
                 val savedFacing = prefs.getInt("lens_facing", CameraSelector.LENS_FACING_BACK)
                 val savedPhysical = prefs.getBoolean("is_physical", false)
-                val selected = cameraLenses.firstOrNull {
+                val mode = lensMode()
+                allLensesRequested = mode == LensMode.ALL
+                val savedLens = cameraLenses.firstOrNull {
                     it.cameraId == savedId && it.facing == savedFacing && it.physical == savedPhysical
+                }
+                // Auto: bästa baklinsen (huvudlins + OIS/EIS). Alla linser:
+                // vald baklins som huvud, annars bästa baklinsen.
+                val bestBack = LensLogic.bestBackLens(cameraLenses.map { it.candidate() })
+                    ?.let { best -> cameraLenses.firstOrNull { it.cameraId == best.cameraId } }
+                val selected = when (mode) {
+                    LensMode.AUTO_BEST -> bestBack ?: savedLens
+                    LensMode.ALL -> savedLens?.takeIf { it.facing == CameraSelector.LENS_FACING_BACK }
+                        ?: bestBack ?: savedLens
+                    LensMode.SELECTED -> savedLens
                 } ?: cameraLenses.firstOrNull {
                     it.facing == CameraSelector.LENS_FACING_BACK && it.label.startsWith("Huvudkamera")
-                } ?: cameraLenses.firstOrNull { it.facing == CameraSelector.LENS_FACING_BACK } ?: cameraLenses.first()
+                } ?: cameraLenses.firstOrNull { it.facing == CameraSelector.LENS_FACING_BACK }
+                ?: cameraLenses.first()
                 selectedCameraId = selected.cameraId
                 selectedLensFacing = selected.facing
                 selectedLensPhysical = selected.physical
@@ -1062,51 +1222,111 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                 val selectedInfo = provider.availableCameraInfos.firstOrNull {
                     selectedSelector.filter(listOf(it)).isNotEmpty()
                 } ?: throw IllegalStateException("${selected.label} saknas i CameraX")
-                val (mainPreview, mainVideo) = makeVideoCapture(selectedInfo)
+                val (mainPreview, mainVideo) = makeVideoCapture(selectedInfo, isMain = true)
                 mainPreview.surfaceProvider = previewView.surfaceProvider
                 videoCapture = mainVideo
                 frontCapture = null
+                extraCaptures = emptyList()
                 selfiePreview.visibility = android.view.View.GONE
                 pipFrame.visibility = View.GONE
                 val selectedIsBack = selected.facing == CameraSelector.LENS_FACING_BACK
+                val concurrentSets = provider.availableConcurrentCameraInfos.map { cameraList ->
+                    cameraList.map { Camera2CameraInfo.from(it).cameraId }.toSet()
+                }
                 concurrentSupported = selectedIsBack && provider.availableConcurrentCameraInfos.any { cameraList ->
                     cameraList.any { selectedSelector.filter(listOf(it)).isNotEmpty() } &&
                         cameraList.any { CameraSelector.DEFAULT_FRONT_CAMERA.filter(listOf(it)).isNotEmpty() }
                 }
-                if (selectedIsBack && dualEnabled && concurrentSupported) {
+                // Extralinser för "Alla linser": bara kombinationer telefonen
+                // själv listar som concurrent. Fysiska underlinser under samma
+                // logiska kamera kan inte köras samtidigt (se CameraLogic).
+                val wantedExtras: List<ExtraLensCapture> = if (mode == LensMode.ALL && selectedIsBack) {
+                    LensLogic.extraLenses(
+                        selected.candidate(), cameraLenses.map { it.candidate() }, concurrentSets,
+                    ).mapIndexedNotNull { index, candidate ->
+                        val lens = cameraLenses.firstOrNull { it.cameraId == candidate.cameraId }
+                            ?: return@mapIndexedNotNull null
+                        val selector = selectorFor(lens)
+                        val info = provider.availableCameraInfos.firstOrNull {
+                            selector.filter(listOf(it)).isNotEmpty()
+                        } ?: return@mapIndexedNotNull null
+                        ExtraLensCapture(lens, LensLogic.fileTag(candidate, index), makeVideoCapture(info).second)
+                    }
+                } else emptyList()
+                val frontPair = if (selectedIsBack && dualEnabled && concurrentSupported) {
+                    provider.availableCameraInfos.firstOrNull {
+                        CameraSelector.DEFAULT_FRONT_CAMERA.filter(listOf(it)).isNotEmpty()
+                    }?.let { makeVideoCapture(it) }
+                } else null
+                // Försök rikaste kombinationen först; trappa ned ärligt:
+                // alla extralinser+front -> färre extralinser -> bara front
+                // -> enkelkamera. Statusraden säger vad som faktiskt blev.
+                var boundExtras: List<ExtraLensCapture> = emptyList()
+                var boundFront = false
+                var bound = false
+                val attempts = mutableListOf<Pair<Int, Boolean>>()
+                for (count in wantedExtras.size downTo 0) {
+                    if (frontPair != null) attempts += count to true
+                    attempts += count to false
+                }
+                for ((extraCount, useFront) in attempts) {
+                    if (extraCount == 0 && !useFront) break
                     try {
-                        val frontInfo = provider.availableCameraInfos.first {
-                            CameraSelector.DEFAULT_FRONT_CAMERA.filter(listOf(it)).isNotEmpty()
-                        }
-                        val (frontPreview, frontVideo) = makeVideoCapture(frontInfo)
-                        frontPreview.surfaceProvider = selfiePreview.surfaceProvider
-                        val rearConfig = ConcurrentCamera.SingleCameraConfig(
-                            selectedSelector,
-                            UseCaseGroup.Builder().addUseCase(mainPreview).addUseCase(mainVideo).build(),
-                            this
-                        )
-                        val frontConfig = ConcurrentCamera.SingleCameraConfig(
-                            CameraSelector.DEFAULT_FRONT_CAMERA,
-                            UseCaseGroup.Builder().addUseCase(frontPreview).addUseCase(frontVideo).build(),
-                            this
-                        )
-                        provider.bindToLifecycle(listOf(rearConfig, frontConfig))
-                        frontCapture = frontVideo
-                        selfiePreview.visibility = android.view.View.VISIBLE
-                        pipFrame.visibility = View.VISIBLE
-                        statusText.text = "DUBBEL PÅ · GPS KLAR"
-                    } catch (dualError: Exception) {
                         provider.unbindAll()
-                        provider.bindToLifecycle(this, selectedSelector, mainPreview, mainVideo)
-                        statusText.text = "ENKELKAMERA · GPS KLAR"
+                        val configs = mutableListOf(
+                            ConcurrentCamera.SingleCameraConfig(
+                                selectedSelector,
+                                UseCaseGroup.Builder().addUseCase(mainPreview).addUseCase(mainVideo).build(),
+                                this,
+                            )
+                        )
+                        val extras = wantedExtras.take(extraCount)
+                        extras.forEach { extra ->
+                            configs += ConcurrentCamera.SingleCameraConfig(
+                                selectorFor(extra.lens),
+                                UseCaseGroup.Builder().addUseCase(extra.capture).build(),
+                                this,
+                            )
+                        }
+                        if (useFront && frontPair != null) {
+                            frontPair.first.surfaceProvider = selfiePreview.surfaceProvider
+                            configs += ConcurrentCamera.SingleCameraConfig(
+                                CameraSelector.DEFAULT_FRONT_CAMERA,
+                                UseCaseGroup.Builder().addUseCase(frontPair.first)
+                                    .addUseCase(frontPair.second).build(),
+                                this,
+                            )
+                        }
+                        provider.bindToLifecycle(configs)
+                        boundExtras = extras
+                        boundFront = useFront && frontPair != null
+                        bound = true
+                        break
+                    } catch (bindError: Exception) {
+                        // Nästa, enklare kombination.
                     }
-                } else {
+                }
+                if (!bound) {
+                    provider.unbindAll()
                     provider.bindToLifecycle(this, selectedSelector, mainPreview, mainVideo)
-                    statusText.text = if (selectedIsBack && dualEnabled) {
-                        "DUBBEL EJ STÖDD"
-                    } else {
-                        "KAMERA KLAR"
-                    }
+                }
+                extraCaptures = boundExtras
+                if (boundFront && frontPair != null) {
+                    frontCapture = frontPair.second
+                    selfiePreview.visibility = android.view.View.VISIBLE
+                    pipFrame.visibility = View.VISIBLE
+                }
+                statusText.text = when {
+                    boundExtras.isNotEmpty() ->
+                        "ALLA LINSER: ${boundExtras.size + 1} BAK" +
+                            (if (boundFront) "+FRONT" else "") +
+                            " · STAB $activeStabilizationLabel"
+                    allLensesRequested ->
+                        "ALLA LINSER EJ STÖDD · ENKEL · STAB $activeStabilizationLabel"
+                    boundFront -> "DUBBEL PÅ · STAB $activeStabilizationLabel"
+                    selectedIsBack && dualEnabled ->
+                        "DUBBEL EJ STÖDD · STAB $activeStabilizationLabel"
+                    else -> "KAMERA KLAR · STAB $activeStabilizationLabel"
                 }
                 cameraModeButton.text = if (frontCapture != null) "DUBBEL PÅ" else "DUBBEL AV"
             } catch (e: Exception) { statusText.text = "Kamerafel: ${e.message}" }
@@ -1146,15 +1366,23 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length > 0L } == true
     }.getOrDefault(false)
 
+    private fun bufferModeEnabled(): Boolean =
+        videoPrefs().getBoolean("buffer_mode", true)
+
     private fun startRecording(autoStarted: Boolean = false, parkingEvent: Boolean = false) {
         if (sessionActive || recording != null) return
         sessionAutoStarted = autoStarted
         sessionParkingEvent = parkingEvent
+        // Buffertläget gäller manuell och autostartad inspelning, inte parkeringsevent.
+        sessionBuffer = !parkingEvent && bufferModeEnabled()
+        bufferSaveActive = false
         sessionTrigger = TriggerLogic.fromFlags(autoStarted, parkingEvent)
         sessionSegmentMinutes = SettingsLogic.segmentMinutes(
             videoPrefs().getInt(SettingsLogic.KEY_SEGMENT_MINUTES, SettingsLogic.DEFAULT_SEGMENT_MINUTES))
         sessionLoopLimitBytes = SettingsLogic.loopLimitBytes(
             videoPrefs().getInt(SettingsLogic.KEY_LOOP_LIMIT_GB, SettingsLogic.DEFAULT_LOOP_LIMIT_GB))
+        sessionSegmentMs = if (sessionBuffer) BufferLogic.SEGMENT_MS
+            else sessionSegmentMinutes * 60_000L
         sessionActive = true
         segmentIndex = 0
         previousSegmentUri = null
@@ -1165,7 +1393,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     /** Startar ett segment (bak + eventuell front). Anropas även automatiskt vid segmentbyte. */
     private fun startSegment() {
         val capture = videoCapture ?: run { sessionActive = false; return }
-        val stabilization = RecordingStabilizer.get(this)
+        val stabilization = effectiveDigitalStrength()
         val burnHud = videoPrefs().getBoolean(SettingsLogic.KEY_BURN_HUD, SettingsLogic.DEFAULT_BURN_HUD)
         val keepOriginal = videoPrefs().getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
         segmentIndex++
@@ -1174,20 +1402,21 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         currentSegmentState = state
         hudSamples = state.hudSamples
         locationSamples = state.locationSamples
-        val values = ContentValues().apply { put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_${state.trigger.fileTag}_${System.currentTimeMillis()}.mp4"); put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS") }
+        val values = ContentValues().apply { put(MediaStore.Video.Media.DISPLAY_NAME, "SpeedCam_${if (sessionBuffer) "BUFFERT_" else ""}${state.trigger.fileTag}_${System.currentTimeMillis()}.mp4"); put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS") }
         val options = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(values).build()
         var pending = capture.output.prepareRecording(this, options)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) pending = pending.withAudioEnabled()
         locationSamples.add(CsvLogic.HEADER)
         startElapsed = SystemClock.elapsedRealtime()
         startFrontSegment(stabilization, state)
+        startExtraSegments(stabilization, state)
         recording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> {
                     setRecordingUi(true)
                     refreshGuardService()
                     startLocation()
-                    statusText.text = if (sessionSegmentMinutes > 0) "● REC · SEGMENT $segmentIndex" else "● REC"
+                    statusText.text = when { sessionBuffer -> "● BUFFERT 2 MIN · SEGMENT $segmentIndex"; sessionSegmentMinutes > 0 -> "● REC · SEGMENT $segmentIndex"; else -> "● REC" }
                     sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
                         sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_GAME)
                     }
@@ -1208,6 +1437,8 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                         val wasParkingEvent = sessionParkingEvent
                         sessionParkingEvent = false
                         sessionAutoStarted = false
+                        sessionBuffer = false
+                        bufferSaveActive = false
                         if (wasParkingEvent && parkingGuardActive) {
                             // Återgå till vakt efter parkeringseventet.
                             sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
@@ -1228,13 +1459,15 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                         saveTelemetry(state.locationSamples)
                         val sourceUri = event.outputResults.outputUri
                         val locked = state.locked || currentSegmentLocked
-                        segmentStore.register(sourceUri, locked = locked)
+                        segmentStore.register(sourceUri, locked = locked, bufferOwned = sessionBuffer)
                         if (!locked) previousSegmentUri = sourceUri
                         segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(sourceUri.toString()))
                         // Samma export oavsett startorsak: manuell, autostart,
                         // parkering och incident får alla inbränd HUD enligt
                         // inställningarna – även utan GPS-sampel (GPS SÖKER).
-                        val exported = enqueueExport(sourceUri, stabilization, burnHud, keepOriginal, state, locked)
+                        val exported = enqueueExport(sourceUri, stabilization, burnHud, keepOriginal, state, locked,
+                            outputTagOverride = if (sessionBuffer) "BUFFERT_${state.trigger.fileTag}" else null)
+                        if (sessionBuffer) segmentStore.deleteExpiredBuffer()
                         if (!exported && !restart) statusText.text = "Video sparad utan omkodning"
                     }
                     if (restart) startSegment()
@@ -1269,7 +1502,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                         } else {
                             val frontUri = frontEvent.outputResults.outputUri
                             val locked = state.locked
-                            segmentStore.register(frontUri, locked = locked)
+                            segmentStore.register(frontUri, locked = locked, bufferOwned = sessionBuffer)
                             segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = setOf(frontUri.toString()))
                             // Frontvideon får samma inbrända HUD som bakvideon,
                             // med segmentets egna sampel och startorsak.
@@ -1278,11 +1511,65 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                         // Segmentbyte hann före frontfilens avslut: starta nästa frontsegment nu.
                         val nextState = currentSegmentState
                         if (sessionActive && recording != null && nextState != null) {
-                            startFrontSegment(RecordingStabilizer.get(this), nextState)
+                            startFrontSegment(effectiveDigitalStrength(), nextState)
                         }
                     }
                 }
         } catch (e: Exception) { statusText.text = "Selfie kunde inte startas: ${e.message}" }
+    }
+
+    /**
+     * Extralinser ("Alla linser") segmenteras i samma takt som huvudlinsen
+     * och exporteras med samma inbrända HUD, märkta med linstagg i filnamnet.
+     */
+    private fun startExtraSegments(stabilization: RecordingStabilizer.Strength, state: SegmentState) {
+        val burnHud = videoPrefs().getBoolean(SettingsLogic.KEY_BURN_HUD, SettingsLogic.DEFAULT_BURN_HUD)
+        val keepOriginal = videoPrefs().getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
+        extraCaptures.forEach { extra ->
+            if (extra.recording != null) return@forEach
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME,
+                    "SpeedCam_${extra.tag}_${state.trigger.fileTag}_${System.currentTimeMillis()}.mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SpeedCamGPS")
+            }
+            val options = MediaStoreOutputOptions.Builder(
+                contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                .setContentValues(values).build()
+            try {
+                extra.recording = extra.capture.output.prepareRecording(this, options)
+                    .start(ContextCompat.getMainExecutor(this)) { event ->
+                        if (event is VideoRecordEvent.Finalize) {
+                            extra.recording = null
+                            if (event.hasError()) {
+                                if (sessionActive) {
+                                    statusText.text = "${extra.tag}-video misslyckades: ${event.error}"
+                                }
+                            } else {
+                                val uri = event.outputResults.outputUri
+                                val locked = state.locked
+                                segmentStore.register(uri, locked = locked, bufferOwned = sessionBuffer)
+                                segmentStore.enforceLoop(
+                                    sessionLoopLimitBytes, protectedUris = setOf(uri.toString()))
+                                enqueueExport(
+                                    uri, stabilization, burnHud, keepOriginal, state, locked,
+                                    outputTagOverride = "${extra.tag}_${state.trigger.fileTag}",
+                                )
+                            }
+                            val nextState = currentSegmentState
+                            if (sessionActive && recording != null && nextState != null) {
+                                startExtraSegments(effectiveDigitalStrength(), nextState)
+                            }
+                        }
+                    }
+            } catch (e: Exception) {
+                statusText.text = "${extra.tag} kunde inte startas: ${e.message}"
+            }
+        }
+    }
+
+    private fun stopExtraRecordings() {
+        extraCaptures.forEach { it.recording?.stop() }
     }
 
     /**
@@ -1301,6 +1588,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         keepOriginal: Boolean,
         state: SegmentState,
         locked: Boolean,
+        outputTagOverride: String? = null,
     ): Boolean {
         if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF, state.trigger)) {
             return false
@@ -1313,14 +1601,14 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             includeHud = burnHud,
             triggerLabel = state.trigger.label,
             startedWallMs = state.startedWallMs,
-            outputTag = state.trigger.fileTag,
+            outputTag = outputTagOverride ?: state.trigger.fileTag,
         ) { uri, message ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
             if (uri != null && isReadableNonEmpty(uri)) {
                 // Incident kan ha låst originalet medan exporten pågick:
                 // exportkopian ska då också vara låst.
                 val lockedNow = locked || state.locked || segmentStore.isLocked(sourceUri)
-                segmentStore.register(uri, locked = lockedNow)
+                segmentStore.register(uri, locked = lockedNow, bufferOwned = sessionBuffer)
                 if (lastVideoUri == sourceUri) lastVideoUri = uri
                 if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
                     runCatching { contentResolver.delete(sourceUri, null, null) }
@@ -1336,19 +1624,20 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
 
     private fun scheduleSegmentRoll() {
         cancelSegmentTimer()
-        if (sessionSegmentMinutes <= 0) return
+        if (sessionSegmentMs <= 0L) return
         val timer = Runnable {
             if (sessionActive && recording != null && incidentCountdown == null &&
-                SegmentLogic.isSegmentDue(startElapsed, SystemClock.elapsedRealtime(), sessionSegmentMinutes)
+                SystemClock.elapsedRealtime() - startElapsed >= sessionSegmentMs
             ) {
                 // Avsluta segmentet snyggt; Finalize startar nästa automatiskt.
                 restartAfterFinalize = true
                 recording?.stop()
                 frontRecording?.stop()
+                stopExtraRecordings()
             }
         }
         segmentTimer = timer
-        segmentHandler.postDelayed(timer, sessionSegmentMinutes * 60_000L)
+        segmentHandler.postDelayed(timer, sessionSegmentMs)
     }
 
     private fun cancelSegmentTimer() {
@@ -1576,6 +1865,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     private fun stopRecording() {
         // Användarstopp avslutar hela sessionen, även mellan segment.
         sessionActive = false
+        bufferSaveActive = false
         restartAfterFinalize = false
         cancelSegmentTimer()
         cancelParkingStopTimer()
@@ -1583,6 +1873,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         sensorManager.unregisterListener(this)
         recording?.stop()
         frontRecording?.stop()
+                stopExtraRecordings()
     }
 
     private fun toggleBlackScreen() {
@@ -1614,6 +1905,55 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         incidentCountdown?.let(incidentHandler::removeCallbacks)
         incidentCountdown = null
         incidentStopAt = 0L
+    }
+
+    /**
+     * Sparar bufferten vid händelse: låser upp till 2 min före, spelar in
+     * 10 s till och låser även det, sedan fortsätter bufferten med nya
+     * segment. Anropas av incidentdetektorn och SPARA-knappen.
+     */
+    private fun saveBufferEvent(incident: Boolean) {
+        if (!sessionBuffer || recording == null) {
+            if (!incident) Toast.makeText(this,
+                "SPARA gäller under buffertinspelning", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (bufferSaveActive) return
+        bufferSaveActive = true
+        val lockedCount = segmentStore.lockBufferWindow()
+        currentSegmentLocked = true
+        currentSegmentState?.let { state ->
+            state.locked = true
+            if (incident) state.trigger = TriggerLogic.upgradedForIncident(state.trigger)
+        }
+        statusText.text = "🔒 SPARAR BUFFERT +10s"
+        Toast.makeText(this,
+            "Buffert sparad 🔒 ($lockedCount segment) – spelar in 10 sekunder till",
+            Toast.LENGTH_LONG).show()
+        RecordingService.start(this, "🔒 Buffert sparad – +10 s")
+        incidentStopAt = SystemClock.elapsedRealtime() + BufferLogic.POST_EVENT_MS
+        val tick = object : Runnable {
+            override fun run() {
+                if (recording == null) { bufferSaveActive = false; cancelIncidentCountdown(); return }
+                val remaining = ((incidentStopAt - SystemClock.elapsedRealtime() + 999L) / 1000L).toInt()
+                if (remaining <= 0) {
+                    incidentCountdown = null
+                    incidentStopAt = 0L
+                    bufferSaveActive = false
+                    // Stäng det låsta efter-segmentet och fortsätt buffra.
+                    restartAfterFinalize = true
+                    recording?.stop()
+                    frontRecording?.stop()
+                    stopExtraRecordings()
+                    statusText.text = "● BUFFERT 2 MIN · SPARAT 🔒"
+                } else {
+                    statusText.text = "🔒 SPARAR +10s · ${remaining}s"
+                    incidentHandler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        incidentCountdown = tick
+        incidentHandler.post(tick)
     }
 
     private fun startIncidentCountdown() {
@@ -1654,12 +1994,32 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         // Samma tröskel i inspelning och parkeringsvakt: ordentligt ryck krävs.
         if (!incidentDetector.onMagnitude(magnitude, now)) return
         if (recording != null) {
-            if (sessionParkingEvent) {
-                // Nytt ryck under parkeringsevent: förläng inspelningen.
-                scheduleParkingStop()
-                statusText.text = "🅿 Nytt ryck – förlänger inspelningen"
-            } else {
-                startIncidentCountdown()
+            val kind = when {
+                sessionParkingEvent -> BufferLogic.SessionKind.PARKING
+                sessionBuffer -> BufferLogic.SessionKind.BUFFER
+                sessionAutoStarted -> BufferLogic.SessionKind.AUTOSTART
+                else -> BufferLogic.SessionKind.MANUAL
+            }
+            when (BufferLogic.incidentAction(kind)) {
+                BufferLogic.IncidentAction.EXTEND_PARKING -> {
+                    scheduleParkingStop()
+                    statusText.text = "🅿 Nytt ryck – förlänger inspelningen"
+                }
+                BufferLogic.IncidentAction.SAVE_BUFFER_PLUS_10S -> saveBufferEvent(incident = true)
+                BufferLogic.IncidentAction.LOCK_AND_STOP_AFTER_10S -> startIncidentCountdown()
+                BufferLogic.IncidentAction.LOCK_ONLY -> {
+                    // Manuell REC: lås segmentet men stoppa ALDRIG inspelningen.
+                    currentSegmentLocked = true
+                    currentSegmentState?.let { state ->
+                        state.locked = true
+                        state.trigger = TriggerLogic.upgradedForIncident(state.trigger)
+                    }
+                    segmentStore.lock(previousSegmentUri)
+                    statusText.text = "● REC 🔒 Incident låst – inspelningen fortsätter"
+                    Toast.makeText(this,
+                        "Kraftigt ryck – segment låst 🔒 Inspelningen fortsätter tills du stoppar den",
+                        Toast.LENGTH_LONG).show()
+                }
             }
         } else if (parkingGuardActive) {
             startParkingEventRecording()
@@ -1719,6 +2079,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         restoreCameraScreen()
         recording?.stop()
         frontRecording?.stop()
+                stopExtraRecordings()
         locationClient.removeLocationUpdates(callback)
         if (::miniMap.isInitialized) miniMap.shutdown()
         thumbnailExecutor.shutdownNow()
