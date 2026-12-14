@@ -204,7 +204,13 @@ object VideoLabelLogic {
             "INCIDENT" in name -> parts += "⚠ INCIDENT"
             "AUTOSTART" in name -> parts += "▶ AUTOSTART"
         }
+        if ("BUFFERT" in name) parts += "⏺ BUFFERT"
         if ("SELFIE" in name) parts += "🤳 FRONT"
+        when {
+            "ULTRAVID" in name -> parts += "🔭 ULTRAVID"
+            "TELE" in name -> parts += "🔭 TELE"
+            "LINS" in name -> parts += "📷 EXTRA LINS"
+        }
         if ("EDITED" in name) parts += "HUD"
         return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
     }
