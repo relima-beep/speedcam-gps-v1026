@@ -30,6 +30,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                             sizeBytes = item.optLong("size", 0L),
                             createdAtMs = item.optLong("created", 0L),
                             locked = item.optBoolean("locked", false),
+                            bufferOwned = item.optBoolean("buffer", false),
                         )
                     )
                 }
@@ -47,6 +48,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                     .put("size", record.sizeBytes)
                     .put("created", record.createdAtMs)
                     .put("locked", record.locked)
+                    .put("buffer", record.bufferOwned)
             )
         }
         prefs.edit().putString(KEY, array.toString()).apply()
@@ -54,7 +56,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
 
     /** Registrerar en inspelad fil. Storleken läses från MediaStore om den inte anges. */
     @Synchronized
-    fun register(uri: Uri, locked: Boolean = false, sizeBytes: Long? = null) {
+    fun register(uri: Uri, locked: Boolean = false, sizeBytes: Long? = null, bufferOwned: Boolean = false) {
         if (uri == Uri.EMPTY) return
         val size = sizeBytes ?: querySize(uri)
         val existing = records()
@@ -64,6 +66,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
             sizeBytes = if (size > 0L) size else previous?.sizeBytes ?: 0L,
             createdAtMs = previous?.createdAtMs ?: System.currentTimeMillis(),
             locked = locked || (previous?.locked == true),
+            bufferOwned = bufferOwned || (previous?.bufferOwned == true),
         )
         save(updated)
     }
@@ -87,6 +90,34 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
     @Synchronized
     fun remove(uri: Uri) {
         save(records().filterNot { it.uri == uri.toString() })
+    }
+
+    /** Låser buffertsegmenten inom fönstret före en händelse (upp till 2 min). */
+    @Synchronized
+    fun lockBufferWindow(eventMs: Long = System.currentTimeMillis()): Int {
+        val toLock = BufferLogic.bufferUrisToLock(records(), eventMs).toSet()
+        if (toLock.isEmpty()) return 0
+        save(records().map { if (it.uri in toLock) it.copy(locked = true) else it })
+        return toLock.size
+    }
+
+    /**
+     * Raderar buffertens egna olåsta segment äldre än 2 minuter.
+     * Låsta/manuellt sparade/oregisterade filer rörs aldrig.
+     */
+    @Synchronized
+    fun deleteExpiredBuffer(nowMs: Long = System.currentTimeMillis()): Int {
+        val expired = BufferLogic.expiredBufferUris(records(), nowMs).toSet()
+        if (expired.isEmpty()) return 0
+        var deleted = 0
+        for (uri in expired) {
+            val removed = runCatching {
+                appContext.contentResolver.delete(Uri.parse(uri), null, null) > 0
+            }.getOrDefault(false)
+            if (removed) deleted++
+        }
+        save(records().filterNot { it.uri in expired })
+        return deleted
     }
 
     /**
