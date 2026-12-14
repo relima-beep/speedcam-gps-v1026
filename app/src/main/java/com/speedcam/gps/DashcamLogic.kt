@@ -9,6 +9,8 @@ data class SegmentRecord(
     val sizeBytes: Long,
     val createdAtMs: Long,
     val locked: Boolean,
+    /** Sant för dashcam-buffertens egna segment (får raderas efter 2 min). */
+    val bufferOwned: Boolean = false,
 )
 
 object LoopLogic {
