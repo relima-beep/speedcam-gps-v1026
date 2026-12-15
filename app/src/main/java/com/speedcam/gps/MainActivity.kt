@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.res.Configuration
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
@@ -73,6 +74,39 @@ import java.util.Locale
 
 /** MVP: rear-camera video + microphone + live GPS HUD. Does not request audio focus. */
 class MainActivity : ComponentActivity(), SensorEventListener {
+    // Språk/profiler/onboarding (v10.37). Språk och Pro är globala,
+    // profiler sparar övriga inställningar (se ProfileLogic).
+    private var appLanguage: AppLanguage = AppLanguage.SWEDISH
+    private lateinit var profileText: TextView
+    private var pendingOnboarding = false
+    private var onboardingStep = OnboardingLogic.STEP_LANGUAGE
+    private var onboardingDialog: AlertDialog? = null
+    private var onboardingProfileName = ""
+    private var onboardingLanguageChanged = false
+
+    override fun attachBaseContext(newBase: Context) {
+        val language = LanguageStore.effective(newBase)
+        val locale = Locale.forLanguageTag(language.code)
+        Locale.setDefault(locale)
+        val config = Configuration(newBase.resources.configuration)
+        config.setLocale(locale)
+        config.setLayoutDirection(locale)
+        super.attachBaseContext(newBase.createConfigurationContext(config))
+    }
+
+    /** Översätter svensk originaltext till valt språk (v10.37). */
+    private fun tr(source: String): String = L10n.translate(appLanguage, source)
+
+    /** Översätter mall med %s/%d och fyller i värden. */
+    private fun trf(template: String, vararg args: Any?): String =
+        L10n.format(appLanguage, template, *args)
+
+    /** Lång förklaringstext via notnyckel. */
+    private fun tnote(key: String): String = L10n.note(appLanguage, key)
+
+    private fun globalPrefs() = LanguageStore.prefs(this)
+    private fun profilePrefs() = getSharedPreferences("speedcam_profiles", MODE_PRIVATE)
+
     private data class CameraLens(
         val cameraId: String,
         val logicalCameraId: String,
@@ -90,7 +124,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         )
     }
 
-    /** Extralins som spelar in parallellt i läget "Alla linser" (v10.31). */
+    /** Extralins som spelar in parallellt i läget tr("Alla linser") (v10.31). */
     private class ExtraLensCapture(
         val lens: CameraLens,
         val tag: String,
@@ -161,7 +195,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         BillingManager(applicationContext) { purchased ->
             runOnUiThread {
                 if (purchased) {
-                    Toast.makeText(this, "SpeedCam Pro är aktivt ✓", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, tr("SpeedCam Pro är aktivt ✓"), Toast.LENGTH_LONG).show()
                     if (recording == null) bindCamera()
                 }
                 updateHud()
@@ -290,7 +324,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 videoPrefs().getBoolean(SettingsLogic.KEY_AUTOSTART_CHARGE, SettingsLogic.DEFAULT_AUTOSTART_CHARGE) &&
                 !sessionActive && recording == null && !parkingGuardActive
             ) {
-                statusText.text = "Laddning ansluten – autostartar"
+                statusText.text = tr("Laddning ansluten – autostartar")
                 startRecording(autoStarted = true)
             }
         }
@@ -336,10 +370,33 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted[Manifest.permission.CAMERA] == true) bindCamera()
         if (granted[Manifest.permission.ACCESS_FINE_LOCATION] == true || granted[Manifest.permission.ACCESS_COARSE_LOCATION] == true) startLocation()
+        // Första start: guiden visas efter behörighetsfrågan, så
+        // dialogerna inte krockar (v10.37).
+        if (pendingOnboarding) {
+            pendingOnboarding = false
+            window.decorView.post { startOnboarding() }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appLanguage = LanguageStore.effective(this)
+        if (appLanguage.rtl) {
+            window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        // Nyinstallation eller uppgradering? Befintliga data (Oleg)
+        // ska aldrig tvingas genom startguiden (v10.37).
+        val hasExistingData = videoPrefs().all.isNotEmpty() ||
+            getSharedPreferences("speedcam_camera", MODE_PRIVATE).all.isNotEmpty() ||
+            getSharedPreferences("segment_index", MODE_PRIVATE).all.isNotEmpty() ||
+            getSharedPreferences("pro_entitlement", MODE_PRIVATE).all.isNotEmpty()
+        pendingOnboarding = OnboardingLogic.shouldShow(
+            LanguageStore.onboardingDone(this), hasExistingData)
+        if (hasExistingData && !LanguageStore.onboardingDone(this)) {
+            LanguageStore.setOnboardingDone(this)
+        }
+        ensureProfilesMigrated()
+        dualEnabled = videoPrefs().getBoolean("dual_enabled", true)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.rgb(12, 13, 17)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
@@ -361,7 +418,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             letterSpacing = -0.04f
         }
         statusText = TextView(this).apply {
-            text = "Kamera startar…"
+            text = tr("Kamera startar…")
             textSize = 10f
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -372,7 +429,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             background = rounded(Color.parseColor("#CC17191F"), dp(24).toFloat())
         }
         recordButton = Button(this).apply {
-            text = "STARTA INSPELNING"
+            text = tr("STARTA INSPELNING")
             textSize = 14f
             letterSpacing = 0.06f
             isAllCaps = false
@@ -450,6 +507,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setTextColor(Color.WHITE)
             setTypeface(typeface, Typeface.BOLD)
         })
+        profileText = TextView(this).apply {
+            textSize = 9f
+            letterSpacing = 0.08f
+            setTextColor(Color.parseColor("#8FD3FF"))
+        }
+        brand.addView(profileText)
         brand.addView(TextView(this).apply {
             text = "GPS CAMERA"
             textSize = 9f
@@ -469,7 +532,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
         speedCard.addView(speedText)
         speedSubtitle = TextView(this).apply {
-            text = "KM/H  ·  GPS SÖKER"
+            text = tr("KM/H  ·  GPS SÖKER")
             textSize = 10f
             letterSpacing = 0.17f
             setTextColor(Color.parseColor("#D2D3D8"))
@@ -492,7 +555,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 setColor(Color.WHITE)
                 setStroke(dp(5), Color.parseColor("#D8323F"))
             }
-            contentDescription = "Hastighetsgräns"
+            contentDescription = tr("Hastighetsgräns")
         }
         root.addView(speedLimitText, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.TOP or Gravity.START).apply {
             topMargin = dp(100); leftMargin = dp(16)
@@ -523,31 +586,37 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         })
 
         cameraModeButton = Button(this).apply {
-            text = if (dualEnabled) "DUBBEL PÅ" else "DUBBEL AV"
+            text = if (dualEnabled) tr("DUBBEL PÅ") else tr("DUBBEL AV")
             isAllCaps = false
-            setOnClickListener { if (recording == null) { dualEnabled = !dualEnabled; bindCamera() } }
+            setOnClickListener {
+                if (recording == null) {
+                    dualEnabled = !dualEnabled
+                    videoPrefs().edit().putBoolean("dual_enabled", dualEnabled).apply()
+                    bindCamera()
+                }
+            }
         }
         lensButton = Button(this).apply {
-            text = "LINS"
+            text = tr("LINS")
             isAllCaps = false
             setOnClickListener { showCameraLensPicker() }
         }
         styleUtilityButton(cameraModeButton)
         styleUtilityButton(lensButton)
         val recentVideosButton = Button(this).apply {
-            text = "FILMER"
+            text = tr("FILMER")
             isAllCaps = false
             setOnClickListener { showRecentVideos() }
         }
         styleUtilityButton(recentVideosButton)
         val settingsButton = Button(this).apply {
-            text = "⚙  INSTÄLLNINGAR"
+            text = tr("⚙  INSTÄLLNINGAR")
             isAllCaps = false
             setOnClickListener { showSettingsMenu() }
         }
         styleUtilityButton(settingsButton)
         parkingButton = Button(this).apply {
-            text = "🅿 PARKERINGSVAKT AV"
+            text = tr("🅿 PARKERINGSVAKT AV")
             isAllCaps = false
             setOnClickListener { toggleParkingGuard() }
         }
@@ -570,7 +639,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         bottomPanel.addView(quickControls, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         val secondRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         saveButton = Button(this).apply {
-            text = "💾 SPARA"
+            text = tr("💾 SPARA")
             isAllCaps = false
             setOnClickListener { saveBufferEvent(incident = false) }
         }
@@ -597,11 +666,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
             isClickable = true
-            contentDescription = "Tryck för att visa SpeedCam igen"
+            contentDescription = tr("Tryck för att visa SpeedCam igen")
             setOnClickListener { restoreCameraScreen() }
         }
         root.addView(blackScreenOverlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
+        updateProfileLabel()
         updateHud()
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
         gpsStatusHandler.postDelayed(gpsStatusTicker, 1_000L)
@@ -621,7 +691,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun setRecordingUi(active: Boolean) {
-        recordButton.text = when { active && sessionBuffer -> "STOPPA BUFFERT"; active -> "STOPPA INSPELNING"; bufferModeEnabled() -> "STARTA BUFFERT (${bufferMinutes()} MIN)"; else -> "STARTA INSPELNING" }
+        recordButton.text = when { active && sessionBuffer -> tr("STOPPA BUFFERT"); active -> tr("STOPPA INSPELNING"); bufferModeEnabled() -> trf("STARTA BUFFERT (%d MIN)", bufferMinutes()); else -> tr("STARTA INSPELNING") }
         recordButton.background = rounded(
             Color.parseColor(if (active) "#8D2431" else "#D8323F"),
             dp(18).toFloat()
@@ -649,19 +719,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun showSettingsMenu() {
         val options = arrayOf(
-            "Videokvalitet och filstorlek",
-            "Kamera: stabilisering, linser och kvalitet",
-            "Originalvideo och HUD-export",
-            "Dashcam: segment, loop och hastighetsvarning",
-            "Vakt: autostart, parkering och fartkameror",
-            "Välj kamera och lins",
-            "Senaste filmerna",
-            "Dela senaste video",
-            "Livestream-inställningar",
-            "Svart skärm under inspelning",
+            tr("Videokvalitet och filstorlek"),
+            tr("Kamera: stabilisering, linser och kvalitet"),
+            tr("Originalvideo och HUD-export"),
+            tr("Dashcam: segment, loop och hastighetsvarning"),
+            tr("Vakt: autostart, parkering och fartkameror"),
+            tr("Välj kamera och lins"),
+            tr("Senaste filmerna"),
+            tr("Dela senaste video"),
+            tr("Livestream-inställningar"),
+            tr("Svart skärm under inspelning"),
+            tr("Språk") + ": " + LanguageStore.choice(this).nativeName,
+            tr("Profiler") + ": " + activeProfile().name,
+            tr("Startguide"),
             if (isPro()) "SpeedCam Pro ✓" else "SpeedCam Pro 🔒"
         )
-        AlertDialog.Builder(this).setTitle("Inställningar")
+        AlertDialog.Builder(this).setTitle(tr("Inställningar"))
             .setItems(options) { _, index -> when (index) {
                 0 -> showVideoQualitySettings()
                 1 -> showCameraSettings()
@@ -673,25 +746,592 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 7 -> shareLatestVideo()
                 8 -> showLiveSettings()
                 9 -> toggleBlackScreen()
-                10 -> showProScreen()
-            } }.setNegativeButton("Stäng", null).show()
+                10 -> showLanguageSettings()
+                11 -> showProfiles()
+                12 -> startOnboarding()
+                13 -> showProScreen()
+            } }.setNegativeButton(tr("Stäng"), null).show()
+    }
+
+    // ---- Språk, profiler och startguide (v10.37) ----
+
+    /** Läser profiler + aktiv id; migrerar befintliga inställningar vid behov. */
+    private fun loadProfiles(): Pair<List<UserProfile>, String> {
+        val prefs = profilePrefs()
+        val (profiles, activeId) = ProfileLogic.ensureProfiles(
+            prefs.getString("profiles", null),
+            prefs.getString("active_profile", null),
+            snapshotCurrentSettings(),
+            tr("Standard"),
+            Triple(tr("Bil"), tr("Motorcykel"), tr("Parkering")),
+        )
+        saveProfiles(profiles, activeId)
+        return profiles to activeId
+    }
+
+    private fun ensureProfilesMigrated() {
+        loadProfiles()
+    }
+
+    private fun saveProfiles(profiles: List<UserProfile>, activeId: String) {
+        profilePrefs().edit()
+            .putString("profiles", ProfileLogic.encodeProfiles(profiles))
+            .putString("active_profile", activeId)
+            .apply()
+    }
+
+    private fun activeProfile(): UserProfile {
+        val (profiles, activeId) = loadProfiles()
+        return profiles.firstOrNull { it.id == activeId } ?: profiles.first()
+    }
+
+    /** Nuvarande inställningar som typade profilvärden (globala val ingår aldrig). */
+    private fun snapshotCurrentSettings(): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        for ((file, keys) in ProfileLogic.PROFILE_KEYS) {
+            val all = getSharedPreferences(file, MODE_PRIVATE).all
+            for (key in keys) {
+                val value = all[key] ?: continue
+                ProfileLogic.encodeValue(value)?.let { result["$file:$key"] = it }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Tillämpar en profils inställningar. Profilnycklar som saknas i
+     * profilen tas bort så standardvärden gäller; globala val (språk,
+     * Pro/testupplåsning) rörs aldrig. Pro-lås gäller fortfarande:
+     * sparade maxval används nedgraderat utan Pro (ProLogic).
+     */
+    private fun applyProfileSettings(settings: Map<String, String>) {
+        val filtered = ProfileLogic.filterProfileSettings(settings)
+        for ((file, keys) in ProfileLogic.PROFILE_KEYS) {
+            val editor = getSharedPreferences(file, MODE_PRIVATE).edit()
+            for (key in keys) {
+                val raw = filtered["$file:$key"]
+                val value = raw?.let { ProfileLogic.decodeValue(it) }
+                when (value) {
+                    is Boolean -> editor.putBoolean(key, value)
+                    is Int -> editor.putInt(key, value)
+                    is String -> editor.putString(key, value)
+                    else -> editor.remove(key)
+                }
+            }
+            editor.apply()
+        }
+        dualEnabled = videoPrefs().getBoolean("dual_enabled", true)
+        cameraModeButton.text = if (dualEnabled) tr("DUBBEL PÅ") else tr("DUBBEL AV")
+        updateProfileLabel()
+        updateHud()
+        setRecordingUi(recording != null)
+        refreshGuardService()
+        if (recording == null && !sessionActive) bindCamera()
+    }
+
+    private fun updateProfileLabel() {
+        if (::profileText.isInitialized) {
+            profileText.text = trf("Profil: %s", activeProfile().name)
+        }
+    }
+
+    /** Sparar nuvarande inställningar i aktiva profilen. */
+    private fun persistActiveProfileSnapshot() {
+        val (profiles, activeId) = loadProfiles()
+        val updated = profiles.map {
+            if (it.id == activeId) it.copy(settings = snapshotCurrentSettings()) else it
+        }
+        saveProfiles(updated, activeId)
+    }
+
+    private fun switchToProfile(targetId: String) {
+        if (recording != null || sessionActive) {
+            Toast.makeText(
+                this, tr("Stoppa inspelningen innan du byter profil"), Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val (profiles, activeId) = loadProfiles()
+        if (targetId == activeId) return
+        val (updated, settings) = ProfileLogic.switchProfile(
+            profiles, activeId, targetId, snapshotCurrentSettings())
+        saveProfiles(updated, targetId)
+        applyProfileSettings(settings)
+        Toast.makeText(
+            this, trf("Profil: %s", activeProfile().name), Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun showLanguageSettings() {
+        if (recording != null || sessionActive) {
+            Toast.makeText(
+                this, tr("Stoppa inspelningen innan du byter profil"), Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val languages = AppLanguage.entries
+        val labels = languages.map { language ->
+            if (language == AppLanguage.SYSTEM) {
+                tr("Systemstandard") + " (" +
+                    L10n.resolve(language, Locale.getDefault().language).nativeName + ")"
+            } else language.nativeName
+        }.toTypedArray()
+        val selected = languages.indexOf(LanguageStore.choice(this)).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(tr("Välj språk"))
+            .setSingleChoiceItems(labels, selected) { dialog, index ->
+                LanguageStore.setChoice(this, languages[index])
+                appLanguage = LanguageStore.effective(this)
+                Toast.makeText(this, tr("Språk sparat"), Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+                // Återskapa så hela UI:t (inkl. RTL för arabiska) byter språk.
+                recreate()
+            }
+            .setNegativeButton(tr("Stäng"), null)
+            .show()
+    }
+
+    private fun showProfiles() {
+        val (profiles, activeId) = loadProfiles()
+        var dialog: AlertDialog? = null
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(4))
+        }
+        layout.addView(TextView(this).apply {
+            text = tr("Profilen sparar dina inställningar. Du kan byta profil när som helst i inställningarna.")
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, 0, 0, dp(10))
+        })
+        profiles.forEach { profile ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val nameButton = Button(this).apply {
+                text = (if (profile.id == activeId) "✓ " else "") + profile.name
+                isAllCaps = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setOnClickListener {
+                    dialog?.dismiss()
+                    switchToProfile(profile.id)
+                }
+            }
+            row.addView(nameButton, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Button(this).apply {
+                text = "✎"
+                contentDescription = tr("Byt namn")
+                setOnClickListener {
+                    dialog?.dismiss()
+                    renameProfileDialog(profile)
+                }
+            })
+            row.addView(Button(this).apply {
+                text = "🗑"
+                contentDescription = tr("Ta bort profil")
+                setOnClickListener {
+                    dialog?.dismiss()
+                    deleteProfile(profile)
+                }
+            })
+            layout.addView(row)
+        }
+        layout.addView(Button(this).apply {
+            text = tr("Ny profil")
+            isAllCaps = false
+            setOnClickListener {
+                dialog?.dismiss()
+                createProfileDialog()
+            }
+        })
+        val scroll = ScrollView(this).apply { addView(layout) }
+        dialog = AlertDialog.Builder(this)
+            .setTitle(tr("Profiler"))
+            .setView(scroll)
+            .setNegativeButton(tr("Stäng"), null)
+            .create()
+        dialog.show()
+    }
+
+    private fun createProfileDialog() {
+        val input = EditText(this).apply {
+            hint = tr("Profilnamn")
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Ny profil"))
+            .setView(input)
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Skapa")) { _, _ ->
+                val name = ProfileLogic.sanitizeName(input.text?.toString())
+                val (profiles, activeId) = loadProfiles()
+                when {
+                    name.isEmpty() -> showProfiles()
+                    ProfileLogic.nameTaken(profiles, name) -> Toast.makeText(
+                        this, tr("En profil med det namnet finns redan"), Toast.LENGTH_LONG,
+                    ).show()
+                    else -> {
+                        // Ny profil utgår från nuvarande inställningar och aktiveras.
+                        persistActiveProfileSnapshot()
+                        val (current, _) = loadProfiles()
+                        val profile = UserProfile(
+                            ProfileLogic.nextId(current), name, snapshotCurrentSettings())
+                        saveProfiles(current + profile, profile.id)
+                        updateProfileLabel()
+                        Toast.makeText(this, tr("Profil sparad"), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun renameProfileDialog(profile: UserProfile) {
+        val input = EditText(this).apply {
+            hint = tr("Profilnamn")
+            setSingleLine(true)
+            setText(profile.name)
+            setSelection(profile.name.length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Byt namn"))
+            .setView(input)
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara")) { _, _ ->
+                val name = ProfileLogic.sanitizeName(input.text?.toString())
+                val (profiles, activeId) = loadProfiles()
+                when {
+                    name.isEmpty() -> showProfiles()
+                    ProfileLogic.nameTaken(profiles, name, exceptId = profile.id) ->
+                        Toast.makeText(
+                            this, tr("En profil med det namnet finns redan"), Toast.LENGTH_LONG,
+                        ).show()
+                    else -> {
+                        saveProfiles(
+                            profiles.map { if (it.id == profile.id) it.copy(name = name) else it },
+                            activeId,
+                        )
+                        updateProfileLabel()
+                        Toast.makeText(this, tr("Profil sparad"), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun deleteProfile(profile: UserProfile) {
+        val (profiles, activeId) = loadProfiles()
+        if (profiles.size <= 1) {
+            Toast.makeText(
+                this, tr("Minst en profil måste finnas"), Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (profile.id == activeId && (recording != null || sessionActive)) {
+            Toast.makeText(
+                this, tr("Stoppa inspelningen innan du byter profil"), Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val remaining = profiles.filter { it.id != profile.id }
+        if (profile.id == activeId) {
+            val next = remaining.first()
+            saveProfiles(remaining, next.id)
+            applyProfileSettings(next.settings)
+        } else {
+            saveProfiles(remaining, activeId)
+        }
+        Toast.makeText(this, tr("Profil borttagen"), Toast.LENGTH_SHORT).show()
+    }
+
+    // ---- Startguide (onboarding) ----
+
+    private var obLensMode = 0
+    private var obQuality = 1
+    private var obBufferOn = true
+    private var obBufferMinutes = 2
+    private var obAutostart = false
+    private var obCameraWarning = true
+    private var obSpeedWarning = true
+
+    private fun startOnboarding() {
+        onboardingStep = OnboardingLogic.STEP_LANGUAGE
+        onboardingProfileName = activeProfile().name
+        onboardingLanguageChanged = false
+        initOnboardingSettingsFromPrefs()
+        showOnboardingStep()
+    }
+
+    private fun initOnboardingSettingsFromPrefs() {
+        val prefs = videoPrefs()
+        obLensMode = rawLensMode().ordinal
+        obQuality = RecordingQualityLevel.fromPref(prefs.getInt("quality_level", 1)).ordinal
+        obBufferOn = prefs.getBoolean("buffer_mode", true)
+        obBufferMinutes = bufferMinutesPref()
+        obAutostart = prefs.getBoolean(
+            SettingsLogic.KEY_AUTOSTART_DRIVE, SettingsLogic.DEFAULT_AUTOSTART_DRIVE)
+        obCameraWarning = prefs.getBoolean(
+            SettingsLogic.KEY_CAMERA_WARNING, SettingsLogic.DEFAULT_CAMERA_WARNING)
+        obSpeedWarning = prefs.getBoolean(
+            SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING)
+    }
+
+    private fun showOnboardingStep() {
+        onboardingDialog?.dismiss()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+        }
+        val title = when (onboardingStep) {
+            OnboardingLogic.STEP_LANGUAGE ->
+                tr("Välkommen till SpeedCam GPS") + "\n" + tr("Steg 1: Språk")
+            OnboardingLogic.STEP_PROFILE -> tr("Steg 2: Profil")
+            OnboardingLogic.STEP_SETTINGS -> tr("Steg 3: Inställningar")
+            else -> tr("Steg 4: Klart")
+        }
+        when (onboardingStep) {
+            OnboardingLogic.STEP_LANGUAGE -> {
+                val choice = LanguageStore.choice(this)
+                AppLanguage.entries.forEach { language ->
+                    val label = if (language == AppLanguage.SYSTEM) {
+                        tr("Systemstandard") + " (" +
+                            L10n.resolve(language, Locale.getDefault().language).nativeName + ")"
+                    } else language.nativeName
+                    layout.addView(android.widget.RadioButton(this).apply {
+                        text = label
+                        isChecked = language == choice
+                        textSize = 16f
+                        setOnClickListener {
+                            LanguageStore.setChoice(this@MainActivity, language)
+                            appLanguage = LanguageStore.effective(this@MainActivity)
+                            onboardingLanguageChanged = true
+                            showOnboardingStep()
+                        }
+                    })
+                }
+            }
+            OnboardingLogic.STEP_PROFILE -> {
+                layout.addView(TextView(this).apply {
+                    text = tr("Profilen sparar dina inställningar. Du kan byta profil när som helst i inställningarna.")
+                    textSize = 14f
+                    setPadding(0, 0, 0, dp(10))
+                })
+                layout.addView(EditText(this).apply {
+                    id = android.R.id.edit
+                    hint = tr("Profilnamn")
+                    setSingleLine(true)
+                    setText(onboardingProfileName)
+                    setSelection(onboardingProfileName.length)
+                })
+            }
+            OnboardingLogic.STEP_SETTINGS -> {
+                val pro = isPro()
+                fun spinner(labels: Array<String>, selected: Int) =
+                    android.widget.Spinner(this).apply {
+                        adapter = android.widget.ArrayAdapter(
+                            this@MainActivity,
+                            android.R.layout.simple_spinner_dropdown_item, labels)
+                        setSelection(selected.coerceIn(0, labels.lastIndex))
+                    }
+                fun label(text: String) = TextView(this).apply {
+                    this.text = text
+                    setPadding(0, dp(10), 0, 0)
+                }
+                val lensSpinner = spinner(
+                    arrayOf(
+                        tr("Vald lins"),
+                        ProLogic.lockLabel(
+                            tr("Alla linser samtidigt (egna filer)"),
+                            ProLogic.lensModeLocked(LensMode.ALL, pro)),
+                        tr("Auto: bästa linsen"),
+                    ), obLensMode)
+                lensSpinner.id = 1001
+                val qualitySpinner = spinner(
+                    arrayOf(
+                        tr("Standard (enligt videokvalitet)"),
+                        tr("Hög (1080p)"),
+                        ProLogic.lockLabel(
+                            tr("Max (4K om telefonen klarar)"),
+                            ProLogic.qualityLocked(RecordingQualityLevel.MAX, pro)),
+                    ), obQuality)
+                qualitySpinner.id = 1002
+                val bufferSpinner = spinner(
+                    arrayOf(
+                        tr("Buffert 2 minuter"),
+                        ProLogic.lockLabel(
+                            tr("Buffert 5 minuter"),
+                            ProLogic.bufferChoiceLocked(ProLogic.PRO_BUFFER_MINUTES, pro)),
+                    ),
+                    ProLogic.BUFFER_MINUTE_CHOICES.indexOf(obBufferMinutes).coerceAtLeast(0))
+                bufferSpinner.id = 1003
+                layout.addView(label(tr("Kameraläge")))
+                layout.addView(lensSpinner)
+                layout.addView(label(tr("Kvalitet")))
+                layout.addView(qualitySpinner)
+                layout.addView(android.widget.CheckBox(this).apply {
+                    id = 1004
+                    text = tr("Buffert på")
+                    isChecked = obBufferOn
+                    textSize = 16f
+                })
+                layout.addView(label(tr("Buffertlängd")))
+                layout.addView(bufferSpinner)
+                layout.addView(android.widget.CheckBox(this).apply {
+                    id = 1005
+                    text = tr("Autostart vid körning")
+                    isChecked = obAutostart
+                    textSize = 16f
+                })
+                layout.addView(android.widget.CheckBox(this).apply {
+                    id = 1006
+                    text = tr("Fartkameravarningar")
+                    isChecked = obCameraWarning
+                    textSize = 16f
+                })
+                layout.addView(android.widget.CheckBox(this).apply {
+                    id = 1007
+                    text = tr("Hastighetsvarning")
+                    isChecked = obSpeedWarning
+                    textSize = 16f
+                })
+            }
+            else -> {
+                layout.addView(TextView(this).apply {
+                    text = tr("Allt klart! Appen är redo att användas.") + "\n\n" +
+                        trf("Profil: %s", onboardingProfileName) + "\n" +
+                        tr("Språk") + ": " + appLanguage.nativeName
+                    textSize = 15f
+                })
+            }
+        }
+        val scroll = ScrollView(this).apply { addView(layout) }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(scroll)
+            .setCancelable(false)
+        if (onboardingStep > OnboardingLogic.STEP_LANGUAGE) {
+            builder.setNeutralButton(tr("Tillbaka")) { _, _ ->
+                captureOnboardingStep(layout)
+                onboardingStep = OnboardingLogic.previousStep(onboardingStep)
+                showOnboardingStep()
+            }
+        }
+        builder.setNegativeButton(tr("Hoppa över")) { _, _ -> finishOnboarding(save = false) }
+        builder.setPositiveButton(
+            if (OnboardingLogic.isLastStep(onboardingStep)) tr("Klart") else tr("Nästa")
+        ) { _, _ ->
+            captureOnboardingStep(layout)
+            if (OnboardingLogic.isLastStep(onboardingStep)) {
+                finishOnboarding(save = true)
+            } else {
+                if (onboardingStep == OnboardingLogic.STEP_PROFILE) {
+                    applyOnboardingProfile()
+                    initOnboardingSettingsFromPrefs()
+                }
+                onboardingStep = OnboardingLogic.nextStep(onboardingStep)
+                showOnboardingStep()
+            }
+        }
+        onboardingDialog = builder.create()
+        onboardingDialog?.show()
+    }
+
+    /** Läser av guidens aktuella steg innan det byts. */
+    private fun captureOnboardingStep(layout: LinearLayout) {
+        when (onboardingStep) {
+            OnboardingLogic.STEP_PROFILE -> {
+                val input = layout.findViewById<EditText>(android.R.id.edit)
+                val name = ProfileLogic.sanitizeName(input?.text?.toString())
+                if (name.isNotEmpty()) onboardingProfileName = name
+            }
+            OnboardingLogic.STEP_SETTINGS -> {
+                obLensMode = layout.findViewById<android.widget.Spinner>(1001)
+                    ?.selectedItemPosition ?: obLensMode
+                obQuality = layout.findViewById<android.widget.Spinner>(1002)
+                    ?.selectedItemPosition ?: obQuality
+                val bufferIndex = layout.findViewById<android.widget.Spinner>(1003)
+                    ?.selectedItemPosition ?: 0
+                obBufferMinutes = ProLogic.BUFFER_MINUTE_CHOICES
+                    .getOrElse(bufferIndex) { 2 }
+                obBufferOn = layout.findViewById<android.widget.CheckBox>(1004)
+                    ?.isChecked ?: obBufferOn
+                obAutostart = layout.findViewById<android.widget.CheckBox>(1005)
+                    ?.isChecked ?: obAutostart
+                obCameraWarning = layout.findViewById<android.widget.CheckBox>(1006)
+                    ?.isChecked ?: obCameraWarning
+                obSpeedWarning = layout.findViewById<android.widget.CheckBox>(1007)
+                    ?.isChecked ?: obSpeedWarning
+            }
+        }
+    }
+
+    /**
+     * Profilsteget: befintligt profilnamn aktiverar den profilen,
+     * nytt namn döper om aktiva profilen.
+     */
+    private fun applyOnboardingProfile() {
+        val name = ProfileLogic.sanitizeName(onboardingProfileName)
+        if (name.isEmpty()) return
+        val (profiles, activeId) = loadProfiles()
+        val existing = profiles.firstOrNull { it.name.equals(name, ignoreCase = true) }
+        when {
+            existing != null && existing.id != activeId -> switchToProfile(existing.id)
+            existing == null -> {
+                saveProfiles(
+                    profiles.map { if (it.id == activeId) it.copy(name = name) else it },
+                    activeId,
+                )
+                updateProfileLabel()
+            }
+        }
+        onboardingProfileName = activeProfile().name
+    }
+
+    private fun finishOnboarding(save: Boolean) {
+        onboardingDialog?.dismiss()
+        onboardingDialog = null
+        if (save) {
+            val pro = isPro()
+            val editor = videoPrefs().edit()
+                .putBoolean("buffer_mode", obBufferOn)
+                .putBoolean(SettingsLogic.KEY_AUTOSTART_DRIVE, obAutostart)
+                .putBoolean(SettingsLogic.KEY_CAMERA_WARNING, obCameraWarning)
+                .putBoolean(SettingsLogic.KEY_SPEED_WARNING, obSpeedWarning)
+            // Låsta Pro-val sparas inte utan Pro.
+            if (!ProLogic.lensModeLocked(LensMode.fromPref(obLensMode), pro)) {
+                editor.putInt("lens_mode", obLensMode)
+            }
+            if (!ProLogic.qualityLocked(RecordingQualityLevel.fromPref(obQuality), pro)) {
+                editor.putInt("quality_level", obQuality)
+            }
+            if (!ProLogic.bufferChoiceLocked(obBufferMinutes, pro)) {
+                editor.putInt("buffer_minutes", obBufferMinutes)
+            }
+            editor.apply()
+            persistActiveProfileSnapshot()
+            refreshGuardService()
+            if (recording == null && !sessionActive) bindCamera()
+            setRecordingUi(recording != null)
+        }
+        LanguageStore.setOnboardingDone(this)
+        updateProfileLabel()
+        if (onboardingLanguageChanged) recreate()
     }
 
     private fun showExportSettings() {
         val prefs = videoPrefs()
         val keepOriginal = android.widget.CheckBox(this).apply {
-            text = "Behåll originalvideo efter export"
+            text = tr("Behåll originalvideo efter export")
             isChecked = prefs.getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
             textSize = 16f
         }
         val burnHud = android.widget.CheckBox(this).apply {
-            text = "Bränn in GPS-HUD i exporterad video"
+            text = tr("Bränn in GPS-HUD i exporterad video")
             isChecked = prefs.getBoolean(SettingsLogic.KEY_BURN_HUD, SettingsLogic.DEFAULT_BURN_HUD)
             textSize = 16f
         }
         val note = TextView(this).apply {
-            text = "Originalet tas bara bort om du stänger av det första valet och exporten har lyckats och verifierats. " +
-                "Om både HUD och stabilisering är av kodas videon inte om alls."
+            text = tnote("note_export")
             textSize = 13f
             setTextColor(Color.DKGRAY)
             setPadding(0, dp(12), 0, 0)
@@ -704,15 +1344,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             addView(note)
         }
         AlertDialog.Builder(this)
-            .setTitle("Originalvideo och HUD-export")
+            .setTitle(tr("Originalvideo och HUD-export"))
             .setView(layout)
-            .setNegativeButton("Avbryt", null)
-            .setPositiveButton("Spara") { _, _ ->
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara")) { _, _ ->
                 prefs.edit()
                     .putBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, keepOriginal.isChecked)
                     .putBoolean(SettingsLogic.KEY_BURN_HUD, burnHud.isChecked)
                     .apply()
-                Toast.makeText(this, "Exportinställningar sparade", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, tr("Exportinställningar sparade"), Toast.LENGTH_SHORT).show()
             }
             .show()
     }
@@ -721,7 +1361,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun showDashcamSettings() {
         val prefs = videoPrefs()
         val segmentChoices = listOf(0, 1, 3, 5)
-        val segmentLabels = arrayOf("Av (en lång film)", "1 minut", "3 minuter", "5 minuter")
+        val segmentLabels = arrayOf(tr("Av (en lång film)"), tr("1 minut"), tr("3 minuter"), tr("5 minuter"))
         val loopChoices = listOf(2, 5, 10, 20)
         val loopLabels = arrayOf("2 GB", "5 GB", "10 GB", "20 GB")
         val segmentSpinner = android.widget.Spinner(this).apply {
@@ -733,12 +1373,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setSelection(loopChoices.indexOf(prefs.getInt(SettingsLogic.KEY_LOOP_LIMIT_GB, SettingsLogic.DEFAULT_LOOP_LIMIT_GB).takeIf { it in loopChoices } ?: SettingsLogic.DEFAULT_LOOP_LIMIT_GB).coerceAtLeast(0))
         }
         val warningCheck = android.widget.CheckBox(this).apply {
-            text = "Varna vid hastighetsöverträdelse (ljud + färg)"
+            text = tr("Varna vid hastighetsöverträdelse (ljud + färg)")
             isChecked = prefs.getBoolean(SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING)
             textSize = 16f
         }
         val bufferCheck = android.widget.CheckBox(this).apply {
-            text = "Buffertinspelning (raderar automatiskt om inget händer)"
+            text = tr("Buffertinspelning (raderar automatiskt om inget händer)")
             isChecked = prefs.getBoolean("buffer_mode", true)
             textSize = 16f
         }
@@ -748,9 +1388,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             adapter = android.widget.ArrayAdapter(
                 this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
                 arrayOf(
-                    "Buffert 2 minuter",
+                    tr("Buffert 2 minuter"),
                     ProLogic.lockLabel(
-                        "Buffert 5 minuter",
+                        tr("Buffert 5 minuter"),
                         ProLogic.bufferChoiceLocked(ProLogic.PRO_BUFFER_MINUTES, pro),
                     ),
                 ),
@@ -759,17 +1399,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 bufferMinuteChoices.indexOf(bufferMinutesPref()).coerceAtLeast(0))
         }
         val note = TextView(this).apply {
-            text = "Buffertläget spelar in kontinuerligt i 30-sekunderssegment och raderar " +
-                "buffertsegment äldre än vald buffertlängd (2 minuter gratis, " +
-                "5 minuter med Pro). Vid ordentligt ryck eller tryck på SPARA " +
-                "låses upp till buffertlängden före plus 10 sekunder efter, och bufferten fortsätter. " +
-                "Olåsta buffertsegment omkodas inte med HUD förrän de låses eller du stoppar " +
-                "bufferten själv, så lång körning bygger ingen exportkö. " +
-                "Manuell inspelning utan buffert stoppas aldrig automatiskt av ett ryck. " +
-                "Segment spelas in i följd utan avbrott i sessionen. När loop-gränsen nås " +
-                "raderas äldsta olåsta segment som appen själv spelat in. Segment vid ett " +
-                "kraftigt ryck låses och raderas aldrig automatiskt. Hastighetsgränsen " +
-                "hämtas från OpenStreetMap och kan saknas eller vara fel på vissa vägar."
+            text = tnote("note_dashcam")
             textSize = 13f
             setTextColor(Color.DKGRAY)
             setPadding(0, dp(12), 0, 0)
@@ -777,21 +1407,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(4))
-            addView(TextView(this@MainActivity).apply { text = "Segmentlängd" })
+            addView(TextView(this@MainActivity).apply { text = tr("Segmentlängd") })
             addView(segmentSpinner)
-            addView(TextView(this@MainActivity).apply { text = "Loop-gräns för inspelningar" })
+            addView(TextView(this@MainActivity).apply { text = tr("Loop-gräns för inspelningar") })
             addView(loopSpinner)
             addView(warningCheck)
             addView(bufferCheck)
-            addView(TextView(this@MainActivity).apply { text = "Buffertlängd" })
+            addView(TextView(this@MainActivity).apply { text = tr("Buffertlängd") })
             addView(bufferSpinner)
             addView(note)
         }
         AlertDialog.Builder(this)
-            .setTitle("Dashcam: segment, loop och hastighetsvarning")
+            .setTitle(tr("Dashcam: segment, loop och hastighetsvarning"))
             .setView(layout)
-            .setNegativeButton("Avbryt", null)
-            .setPositiveButton("Spara") { _, _ ->
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara")) { _, _ ->
                 // Buffert 5 min kräver Pro; låst val sparas inte (v10.35).
                 val chosenBufferMinutes =
                     bufferMinuteChoices[bufferSpinner.selectedItemPosition]
@@ -810,12 +1440,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 if (bufferLocked) {
                     Toast.makeText(
                         this,
-                        "Buffert 5 minuter kräver SpeedCam Pro 🔒",
+                        tr("Buffert 5 minuter kräver SpeedCam Pro 🔒"),
                         Toast.LENGTH_LONG,
                     ).show()
                     showProScreen()
                 } else {
-                    Toast.makeText(this, "Dashcam-inställningar sparade", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, tr("Dashcam-inställningar sparade"), Toast.LENGTH_SHORT).show()
                 }
             }
             .show()
@@ -829,17 +1459,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             isChecked = prefs.getBoolean(key, default)
             textSize = 16f
         }
-        val autostartDrive = check("Autostarta vid körning (över 15 km/h)", "autostart_drive", false)
-        val autostartCharge = check("Autostarta när laddning ansluts", "autostart_charge", false)
-        val parking = check("Parkeringsläge (vakt vid stillastående)", "parking_mode", false)
-        val cameraWarning = check("Varna för fartkameror (OpenStreetMap)", "camera_warning", true)
+        val autostartDrive = check(tr("Autostarta vid körning (över 15 km/h)"), "autostart_drive", false)
+        val autostartCharge = check(tr("Autostarta när laddning ansluts"), "autostart_charge", false)
+        val parking = check(tr("Parkeringsläge (vakt vid stillastående)"), "parking_mode", false)
+        val cameraWarning = check(tr("Varna för fartkameror (OpenStreetMap)"), "camera_warning", true)
         val note = TextView(this).apply {
-            text = "Autostartad inspelning stoppas automatiskt efter 3 minuters stillastående; " +
-                "manuellt startad inspelning stoppas aldrig automatiskt. Parkeringsvakten " +
-                "spelar bara in vid ett ordentligt ryck och låser segmentet. Vakt och " +
-                "bakgrundsinspelning kräver att appen är igång och visar en notis. " +
-                "Fartkameradata kommer från OpenStreetMap och kan saknas eller vara fel." +
-                if (lastParkingEventText.isNotEmpty()) "\n\nSenaste parkeringsevent: $lastParkingEventText" else ""
+            text = tnote("note_guard") +
+                if (lastParkingEventText.isNotEmpty()) "\n\n" + trf("Senaste parkeringsevent: %s", lastParkingEventText) else ""
             textSize = 13f
             setTextColor(Color.DKGRAY)
             setPadding(0, dp(12), 0, 0)
@@ -854,10 +1480,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             addView(note)
         }
         AlertDialog.Builder(this)
-            .setTitle("Vakt: autostart, parkering och fartkameror")
+            .setTitle(tr("Vakt: autostart, parkering och fartkameror"))
             .setView(layout)
-            .setNegativeButton("Avbryt", null)
-            .setPositiveButton("Spara") { _, _ ->
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara")) { _, _ ->
                 prefs.edit()
                     .putBoolean(SettingsLogic.KEY_AUTOSTART_DRIVE, autostartDrive.isChecked)
                     .putBoolean(SettingsLogic.KEY_AUTOSTART_CHARGE, autostartCharge.isChecked)
@@ -867,7 +1493,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 if (!parking.isChecked && parkingGuardActive && recording == null) stopParkingGuard()
                 refreshGuardService()
                 startLocation()
-                Toast.makeText(this, "Vaktinställningar sparade", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, tr("Vaktinställningar sparade"), Toast.LENGTH_SHORT).show()
             }
             .show()
     }
@@ -883,17 +1509,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun refreshGuardService() {
         when {
             recording != null || sessionActive ->
-                RecordingService.start(this, if (sessionParkingEvent) "Parkeringsevent spelas in 🔒" else "● Spelar in")
+                RecordingService.start(this, if (sessionParkingEvent) tr("Parkeringsevent spelas in 🔒") else tr("● Spelar in"))
             parkingGuardActive ->
-                RecordingService.start(this, "🅿 Parkeringsvakt aktiv")
+                RecordingService.start(this, tr("🅿 Parkeringsvakt aktiv"))
             pendingExports > 0 ->
-                RecordingService.start(this, "Exporterar video med inbränd HUD…")
+                RecordingService.start(this, tr("Exporterar video med inbränd HUD…"))
             guardFeaturesEnabled() ->
-                RecordingService.start(this, "SpeedCam vaktar (autostart/parkering på)")
+                RecordingService.start(this, tr("SpeedCam vaktar (autostart/parkering på)"))
             else -> RecordingService.stop(this)
         }
         if (::parkingButton.isInitialized) {
-            parkingButton.text = if (parkingGuardActive) "🅿 VAKT PÅ" else "🅿 PARKERINGSVAKT AV"
+            parkingButton.text = if (parkingGuardActive) tr("🅿 VAKT PÅ") else tr("🅿 PARKERINGSVAKT AV")
         }
     }
 
@@ -914,18 +1540,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         stillSinceElapsedMs = stillSince
         when (action) {
             AutoStartLogic.Action.START -> if (!parkingGuardActive) {
-                statusText.text = "Körning upptäckt – autostartar"
+                statusText.text = tr("Körning upptäckt – autostartar")
                 startRecording(autoStarted = true)
             }
             AutoStartLogic.Action.STOP -> {
-                statusText.text = "Stillastående – autostoppar"
+                statusText.text = tr("Stillastående – autostoppar")
                 stopRecording()
             }
             AutoStartLogic.Action.NONE -> Unit
         }
         if (parkingGuardActive && recording == null && ParkingLogic.shouldLeaveGuard(kmh)) {
             stopParkingGuard()
-            statusText.text = "Körning igen – vakten av"
+            statusText.text = tr("Körning igen – vakten av")
         } else if (ParkingLogic.shouldAutoGuard(
                 parkingEnabled = prefs.getBoolean(SettingsLogic.KEY_PARKING_MODE, SettingsLogic.DEFAULT_PARKING_MODE),
                 recording = sessionActive || recording != null,
@@ -941,9 +1567,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun toggleParkingGuard() {
         if (parkingGuardActive) {
             stopParkingGuard()
-            statusText.text = "Parkeringsvakt av"
+            statusText.text = tr("Parkeringsvakt av")
         } else if (sessionActive || recording != null) {
-            Toast.makeText(this, "Stoppa inspelningen innan vakten startas", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("Stoppa inspelningen innan vakten startas"), Toast.LENGTH_SHORT).show()
         } else {
             startParkingGuard()
         }
@@ -959,8 +1585,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
         startLocation()
         refreshGuardService()
-        statusText.text = "🅿 PARKERINGSVAKT PÅ"
-        Toast.makeText(this, "Parkeringsvakt på – spelar in vid ordentligt ryck", Toast.LENGTH_LONG).show()
+        statusText.text = tr("🅿 PARKERINGSVAKT PÅ")
+        Toast.makeText(this, tr("Parkeringsvakt på – spelar in vid ordentligt ryck"), Toast.LENGTH_LONG).show()
     }
 
     private fun stopParkingGuard() {
@@ -991,11 +1617,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val speedPart = if (kmh != null && limit != null) {
             " · ${kmh.toInt()}/$limit km/h"
         } else if (limit != null) {
-            " · gräns $limit km/h"
+            " · " + trf("gräns %d km/h", limit)
         } else {
             ""
         }
-        cameraBanner.text = "📷 Fartkamera ${distance.toInt()} m$speedPart"
+        cameraBanner.text = trf("📷 Fartkamera %d m", distance.toInt()) + speedPart
         cameraBanner.visibility = View.VISIBLE
         val alreadyWarned = cameraWarnedStages[nearest.camera.id] ?: 0
         if (SpeedCameraLogic.shouldWarn(distance, alreadyWarned, enabled = true)) {
@@ -1046,10 +1672,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             "-- km/h"
         }
         speedSubtitle.text = when (gpsState) {
-            GpsStatusLogic.State.SEARCHING -> "KM/H  ·  GPS SÖKER"
-            GpsStatusLogic.State.STALE -> "KM/H  ·  GPS GAMMAL"
-            GpsStatusLogic.State.NO_SPEED -> "KM/H  ·  GPS UTAN HASTIGHET"
-            GpsStatusLogic.State.LIVE -> "KM/H  ·  LIVE GPS"
+            GpsStatusLogic.State.SEARCHING -> tr("KM/H  ·  GPS SÖKER")
+            GpsStatusLogic.State.STALE -> tr("KM/H  ·  GPS GAMMAL")
+            GpsStatusLogic.State.NO_SPEED -> tr("KM/H  ·  GPS UTAN HASTIGHET")
+            GpsStatusLogic.State.LIVE -> tr("KM/H  ·  LIVE GPS")
         }
         speedText.setTypeface(null, Typeface.BOLD)
         val now = SystemClock.elapsedRealtime()
@@ -1095,7 +1721,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         focusState.setMode(focusMode())
         focusState.onTap(x / previewView.width, y / previewView.height, now)
         showFocusRing(x, y)
-        statusText.text = "◎ ${FocusLogic.label(focusState.mode, tapActive = true)}"
+        statusText.text = "◎ ${tr(FocusLogic.label(focusState.mode, tapActive = true))}"
         val point = runCatching { previewView.meteringPointFactory.createPoint(x, y) }.getOrNull()
             ?: return
         startMetering(camera, point, autoCancel = false)
@@ -1130,7 +1756,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             FocusAction.RELEASE_TO_AUTO -> {
                 runCatching { mainCamera?.cameraControl?.cancelFocusAndMetering() }
                 if (recording == null) {
-                    statusText.text = "◎ ${FocusLogic.label(focusState.mode, tapActive = false)}"
+                    statusText.text = "◎ ${tr(FocusLogic.label(focusState.mode, tapActive = false))}"
                 }
             }
         }
@@ -1153,7 +1779,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             // uppdatera inte om något annat (t.ex. kamerafel) visas.
             val current = statusText.text?.toString().orEmpty()
             if (current.startsWith("◎")) {
-                statusText.text = "◎ FOKUS MITTEN · STAB $activeStabilizationLabel"
+                statusText.text = "◎ ${tr("FOKUS MITTEN")} · STAB $activeStabilizationLabel"
             }
         }
     }
@@ -1212,46 +1838,38 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setSelection(selected.coerceIn(0, labels.lastIndex))
         }
         val stabilizationSpinner = spinner(
-            arrayOf("Av", "Hårdvara (OIS + elektronisk)", "Hårdvara + digital i export"),
+            arrayOf(tr("Av"), tr("Hårdvara (OIS + elektronisk)"), tr("Hårdvara + digital i export")),
             stabilizationMode().ordinal)
         val digitalSpinner = spinner(
-            arrayOf("Digital styrka: av (medel används)", "Digital styrka: låg",
-                "Digital styrka: medel", "Digital styrka: hög"),
+            arrayOf(tr("Digital styrka: av (medel används)"), tr("Digital styrka: låg"),
+                tr("Digital styrka: medel"), tr("Digital styrka: hög")),
             RecordingStabilizer.get(this).ordinal)
         val pro = isPro()
         val lensSpinner = spinner(
             arrayOf(
-                "Vald lins",
+                tr("Vald lins"),
                 ProLogic.lockLabel(
-                    "Alla linser samtidigt (egna filer)",
+                    tr("Alla linser samtidigt (egna filer)"),
                     ProLogic.lensModeLocked(LensMode.ALL, pro),
                 ),
-                "Auto: bästa linsen",
+                tr("Auto: bästa linsen"),
             ),
             rawLensMode().ordinal)
         val qualitySpinner = spinner(
             arrayOf(
-                "Standard (enligt videokvalitet)",
-                "Hög (1080p)",
+                tr("Standard (enligt videokvalitet)"),
+                tr("Hög (1080p)"),
                 ProLogic.lockLabel(
-                    "Max (4K om telefonen klarar)",
+                    tr("Max (4K om telefonen klarar)"),
                     ProLogic.qualityLocked(RecordingQualityLevel.MAX, pro),
                 ),
             ),
             RecordingQualityLevel.fromPref(prefs.getInt("quality_level", 1)).ordinal)
         val focusSpinner = spinner(
-            arrayOf("Mitten (kontinuerlig) + tryck för fokus", "Auto (kamerans vanliga) + tryck för fokus"),
+            arrayOf(tr("Mitten (kontinuerlig) + tryck för fokus"), tr("Auto (kamerans vanliga) + tryck för fokus")),
             focusMode().ordinal)
         val note = TextView(this).apply {
-            text = "Hårdvarustabilisering använder linsens optiska stabilisering (OIS) och " +
-                "elektronisk videostabilisering där telefonen stöder det; aktiv stabilisering " +
-                "visas i statusraden. Alla linser spelar in parallellt till egna filer med " +
-                "inbränd HUD när telefonen stöder kombinationen – linserna kan inte smältas " +
-                "till en enda bild i realtid. Stöds det inte används vald lins och det sägs " +
-                "tydligt i statusraden. Fler linser och 4K ger större filer och mer värme. " +
-                "Fokus Mitten håller autofokus på bildens mitt och fokuserar om var tredje " +
-                "sekund; tryck på förhandsvisningen för att fokusera där i stället – efter " +
-                "5 sekunder återgår fokus till mitten."
+            text = tnote("note_camera")
             textSize = 13f
             setTextColor(Color.DKGRAY)
             setPadding(0, dp(12), 0, 0)
@@ -1259,22 +1877,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(4))
-            addView(TextView(this@MainActivity).apply { text = "Stabilisering" })
+            addView(TextView(this@MainActivity).apply { text = tr("Stabilisering") })
             addView(stabilizationSpinner)
             addView(digitalSpinner)
-            addView(TextView(this@MainActivity).apply { text = "Linser" })
+            addView(TextView(this@MainActivity).apply { text = tr("Linser") })
             addView(lensSpinner)
-            addView(TextView(this@MainActivity).apply { text = "Bildkvalitet" })
+            addView(TextView(this@MainActivity).apply { text = tr("Bildkvalitet") })
             addView(qualitySpinner)
-            addView(TextView(this@MainActivity).apply { text = "Fokus" })
+            addView(TextView(this@MainActivity).apply { text = tr("Fokus") })
             addView(focusSpinner)
             addView(note)
         }
         AlertDialog.Builder(this)
-            .setTitle("Kamera: stabilisering, linser och kvalitet")
+            .setTitle(tr("Kamera: stabilisering, linser och kvalitet"))
             .setView(layout)
-            .setNegativeButton("Avbryt", null)
-            .setPositiveButton("Spara") { _, _ ->
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara")) { _, _ ->
                 // Låsta Pro-val sparas inte utan Pro; tidigare val behålls
                 // och Pro-skärmen visas i stället (v10.35).
                 val chosenLens = LensMode.fromPref(lensSpinner.selectedItemPosition)
@@ -1297,12 +1915,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 if (lensLocked || qualityLocked) {
                     Toast.makeText(
                         this,
-                        "Det valet kräver SpeedCam Pro 🔒",
+                        tr("Det valet kräver SpeedCam Pro 🔒"),
                         Toast.LENGTH_LONG,
                     ).show()
                     showProScreen()
                 } else {
-                    Toast.makeText(this, "Kamerainställningar sparade", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, tr("Kamerainställningar sparade"), Toast.LENGTH_SHORT).show()
                 }
             }
             .show()
@@ -1426,15 +2044,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val sorted = group.sortedWith(compareBy<CameraLens> { it.focalEquivalentMm }.thenBy { it.cameraId })
             sorted.mapIndexed { index, lens ->
                 val label = if (facing == CameraSelector.LENS_FACING_FRONT) {
-                    if (sorted.size > 1) "Framkamera ${index + 1}" else "Framkamera"
+                    if (sorted.size > 1) trf("Framkamera %d", index + 1) else tr("Framkamera")
                 } else {
                     when {
-                        lens.focalEquivalentMm > 0f && lens.focalEquivalentMm < 22f -> "Ultravidvinkel"
-                        lens.focalEquivalentMm >= 45f -> "Tele"
-                        sorted.size > 1 -> "Huvudkamera"
-                        else -> "Bakre kamera"
+                        lens.focalEquivalentMm > 0f && lens.focalEquivalentMm < 22f -> tr("Ultravidvinkel")
+                        lens.focalEquivalentMm >= 45f -> tr("Tele")
+                        sorted.size > 1 -> tr("Huvudkamera")
+                        else -> tr("Bakre kamera")
                     }.let { name ->
-                        if (lens.focalEquivalentMm > 0f) "$name · ${lens.focalEquivalentMm.toInt()} mm ekv." else name
+                        if (lens.focalEquivalentMm > 0f) trf("%s · %d mm ekv.", name, lens.focalEquivalentMm.toInt()) else name
                     }
                 }
                 lens.copy(label = label)
@@ -1458,18 +2076,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun showCameraLensPicker() {
         if (recording != null) {
-            Toast.makeText(this, "Stoppa inspelningen innan du byter kamera", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("Stoppa inspelningen innan du byter kamera"), Toast.LENGTH_SHORT).show()
             return
         }
         if (cameraLenses.isEmpty()) {
-            Toast.makeText(this, "Telefonens kameror har inte lästs in ännu", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("Telefonens kameror har inte lästs in ännu"), Toast.LENGTH_SHORT).show()
             return
         }
         val selected = cameraLenses.indexOfFirst {
             it.cameraId == selectedCameraId && it.facing == selectedLensFacing && it.physical == selectedLensPhysical
         }.coerceAtLeast(0)
         AlertDialog.Builder(this)
-            .setTitle("Välj kamera eller lins")
+            .setTitle(tr("Välj kamera eller lins"))
             .setSingleChoiceItems(cameraLenses.map { it.label }.toTypedArray(), selected) { dialog, index ->
                 val lens = cameraLenses[index]
                 selectedCameraId = lens.cameraId
@@ -1480,11 +2098,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     .putInt("lens_facing", lens.facing)
                     .putBoolean("is_physical", lens.physical)
                     .apply()
-                lensButton.text = "LINS"
+                lensButton.text = tr("LINS")
                 dialog.dismiss()
                 bindCamera()
             }
-            .setNegativeButton("Stäng", null)
+            .setNegativeButton(tr("Stäng"), null)
             .show()
     }
 
@@ -1527,10 +2145,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val entitlement = proEntitlement()
         val price = billingManager.formattedPrice
         val statusLine = when {
-            entitlement.purchased -> "Status: SpeedCam Pro är aktivt (köpt) ✓"
+            entitlement.purchased -> tr("Status: SpeedCam Pro är aktivt (köpt) ✓")
             entitlement.testUnlock ->
-                "Status: Pro upplåst via testupplåsning (utveckling) ✓"
-            else -> "Status: Gratisversion"
+                tr("Status: Pro upplåst via testupplåsning (utveckling) ✓")
+            else -> tr("Status: Gratisversion")
         }
         val aboveLimit = !entitlement.isPro && ProLogic.savedSettingsAboveFreeLimit(
             RecordingQualityLevel.fromPref(videoPrefs().getInt("quality_level", 1)),
@@ -1539,20 +2157,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         )
         val info = TextView(this).apply {
             text = statusLine + "\n\n" +
-                "Pro låser upp:\n" +
-                "• Max-kvalitet (4K om telefonen klarar)\n" +
-                "• Alla linser samtidigt (egna filer per lins)\n" +
-                "• Buffert 5 minuter (gratis: 2 minuter)\n" +
-                "• Bevisklipp: paket med film, rapport, rutt och " +
-                "SHA-256-kontrollsumma från ett låst klipp\n\n" +
-                "Gratis ingår som förut: upp till 1080p, en baklins + front, " +
-                "buffert 2 minuter, HUD-inbränning, fokus och fartkameror.\n\n" +
-                (if (price != null) "Pris: $price (engångsköp via Google Play)."
-                else "Pris visas här när Pro-produkten är skapad i Google Play Console.") +
+                tr("Pro låser upp:") + "\n" +
+                tr("• Max-kvalitet (4K om telefonen klarar)") + "\n" +
+                tr("• Alla linser samtidigt (egna filer per lins)") + "\n" +
+                tr("• Buffert 5 minuter (gratis: 2 minuter)") + "\n" +
+                tr("• Bevisklipp: paket med film, rapport, rutt och SHA-256-kontrollsumma från ett låst klipp") + "\n\n" +
+                tr("Gratis ingår som förut: upp till 1080p, en baklins + front, buffert 2 minuter, HUD-inbränning, fokus och fartkameror.") + "\n\n" +
+                (if (price != null) trf("Pris: %s (engångsköp via Google Play).", price)
+                else tr("Pris visas här när Pro-produkten är skapad i Google Play Console.")) +
                 if (aboveLimit) {
-                    "\n\nDina sparade val ligger över gratisgränsen. De behålls " +
-                        "i inställningarna men används på gratisnivå tills " +
-                        "Pro aktiveras – då gäller de igen automatiskt."
+                    "\n\n" + tr("Dina sparade val ligger över gratisgränsen. De behålls i inställningarna men används på gratisnivå tills Pro aktiveras – då gäller de igen automatiskt.")
                 } else ""
             textSize = 15f
             setPadding(dp(24), dp(8), dp(24), dp(4))
@@ -1567,20 +2181,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             addView(info)
             if (!entitlement.purchased) {
                 addView(actionButton(
-                    if (price != null) "Köp SpeedCam Pro – $price" else "Köp SpeedCam Pro"
+                    if (price != null) trf("Köp SpeedCam Pro – %s", price) else tr("Köp SpeedCam Pro")
                 ) {
                     billingManager.launchPurchase(this@MainActivity) { error ->
                         Toast.makeText(this@MainActivity, error, Toast.LENGTH_LONG).show()
                     }
                 })
-                addView(actionButton("Återställ köp") {
+                addView(actionButton(tr("Återställ köp")) {
                     billingManager.restorePurchases { owned, error ->
                         runOnUiThread {
                             when {
                                 owned -> {
                                     Toast.makeText(
                                         this@MainActivity,
-                                        "SpeedCam Pro återställt ✓", Toast.LENGTH_LONG,
+                                        tr("SpeedCam Pro återställt ✓"), Toast.LENGTH_LONG,
                                     ).show()
                                     dialog?.dismiss()
                                     if (recording == null) bindCamera()
@@ -1590,7 +2204,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                 ).show()
                                 else -> Toast.makeText(
                                     this@MainActivity,
-                                    "Inget Pro-köp hittades på det här Google-kontot",
+                                    tr("Inget Pro-köp hittades på det här Google-kontot"),
                                     Toast.LENGTH_LONG,
                                 ).show()
                             }
@@ -1602,17 +2216,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             // Ska tas bort/döljas före publicering på Google Play.
             addView(actionButton(
                 if (entitlement.testUnlock) {
-                    "Stäng av testupplåsning (utveckling)"
+                    tr("Stäng av testupplåsning (utveckling)")
                 } else {
-                    "Testupplåsning (utveckling)"
+                    tr("Testupplåsning (utveckling)")
                 }
             ) {
                 val nowOn = !proTestUnlock()
                 videoPrefs().edit().putBoolean("pro_test_unlock", nowOn).apply()
                 Toast.makeText(
                     this@MainActivity,
-                    if (nowOn) "Pro testupplåst ✓ (utveckling)"
-                    else "Testupplåsning avstängd",
+                    if (nowOn) tr("Pro testupplåst ✓ (utveckling)")
+                    else tr("Testupplåsning avstängd"),
                     Toast.LENGTH_LONG,
                 ).show()
                 dialog?.dismiss()
@@ -1624,7 +2238,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         dialog = AlertDialog.Builder(this)
             .setTitle("SpeedCam Pro")
             .setView(scroll)
-            .setNegativeButton("Stäng", null)
+            .setNegativeButton(tr("Stäng"), null)
             .create()
         dialog.show()
     }
@@ -1633,12 +2247,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val isHd = videoPrefs().getString("recording_quality", "fhd") == "hd"
         val useHevc = videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
         val choices = arrayOf(
-            "720p + H.265 – minsta fil",
-            "1080p + H.265 – mindre fil",
-            "1080p + H.264 – bredare kompatibilitet"
+            tr("720p + H.265 – minsta fil"),
+            tr("1080p + H.265 – mindre fil"),
+            tr("1080p + H.264 – bredare kompatibilitet")
         )
         val dialogNote = TextView(this).apply {
-            text = "H.265 kodar om videon efter inspelning. Originalet behålls som standard; ändra under Originalvideo och HUD-export om du vill ersätta det."
+            text = tnote("note_quality")
             setPadding(dp(24), dp(4), dp(24), dp(8))
             setTextColor(Color.DKGRAY)
             textSize = 12f
@@ -1649,7 +2263,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             else -> 2
         }
         AlertDialog.Builder(this)
-            .setTitle("Videokvalitet och encoder")
+            .setTitle(tr("Videokvalitet och encoder"))
             .setView(dialogNote)
             .setSingleChoiceItems(choices, selected) { dialog, choice ->
                 videoPrefs().edit()
@@ -1660,7 +2274,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 if (recording == null) bindCamera()
                 Toast.makeText(this, choices[choice], Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("Stäng", null)
+            .setNegativeButton(tr("Stäng"), null)
             .show()
     }
 
@@ -1692,13 +2306,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         ?: bestBack ?: savedLens
                     LensMode.SELECTED -> savedLens
                 } ?: cameraLenses.firstOrNull {
-                    it.facing == CameraSelector.LENS_FACING_BACK && it.label.startsWith("Huvudkamera")
+                    it.facing == CameraSelector.LENS_FACING_BACK && it.label.startsWith(tr("Huvudkamera"))
                 } ?: cameraLenses.firstOrNull { it.facing == CameraSelector.LENS_FACING_BACK }
                 ?: cameraLenses.first()
                 selectedCameraId = selected.cameraId
                 selectedLensFacing = selected.facing
                 selectedLensPhysical = selected.physical
-                lensButton.text = "Kamera: ${selected.label}"
+                lensButton.text = trf("Kamera: %s", selected.label)
                 val selectedSelector = selectorFor(selected)
                 val selectedInfo = provider.availableCameraInfos.firstOrNull {
                     selectedSelector.filter(listOf(it)).isNotEmpty()
@@ -1718,7 +2332,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     cameraList.any { selectedSelector.filter(listOf(it)).isNotEmpty() } &&
                         cameraList.any { CameraSelector.DEFAULT_FRONT_CAMERA.filter(listOf(it)).isNotEmpty() }
                 }
-                // Extralinser för "Alla linser": bara kombinationer telefonen
+                // Extralinser för tr("Alla linser"): bara kombinationer telefonen
                 // själv listar som concurrent. Fysiska underlinser under samma
                 // logiska kamera kan inte köras samtidigt (se CameraLogic).
                 val wantedExtras: List<ExtraLensCapture> = if (mode == LensMode.ALL && selectedIsBack) {
@@ -1809,18 +2423,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
                 statusText.text = when {
                     boundExtras.isNotEmpty() ->
-                        "ALLA LINSER: ${boundExtras.size + 1} BAK" +
+                        trf("ALLA LINSER: %d BAK", boundExtras.size + 1) +
                             (if (boundFront) "+FRONT" else "") +
                             " · STAB $activeStabilizationLabel"
                     allLensesRequested ->
-                        "ALLA LINSER EJ STÖDD · ENKEL · STAB $activeStabilizationLabel"
-                    boundFront -> "DUBBEL PÅ · STAB $activeStabilizationLabel"
+                        tr("ALLA LINSER EJ STÖDD · ENKEL") + " · STAB $activeStabilizationLabel"
+                    boundFront -> tr("DUBBEL PÅ") + " · STAB $activeStabilizationLabel"
                     selectedIsBack && dualEnabled ->
-                        "DUBBEL EJ STÖDD · STAB $activeStabilizationLabel"
-                    else -> "KAMERA KLAR · STAB $activeStabilizationLabel"
-                } + " · ◎ ${FocusLogic.label(focusMode(), tapActive = false)}"
-                cameraModeButton.text = if (frontCapture != null) "DUBBEL PÅ" else "DUBBEL AV"
-            } catch (e: Exception) { statusText.text = "Kamerafel: ${e.message}" }
+                        tr("DUBBEL EJ STÖDD") + " · STAB $activeStabilizationLabel"
+                    else -> tr("KAMERA KLAR") + " · STAB $activeStabilizationLabel"
+                } + " · ◎ ${tr(FocusLogic.label(focusMode(), tapActive = false))}"
+                cameraModeButton.text = if (frontCapture != null) tr("DUBBEL PÅ") else tr("DUBBEL AV")
+            } catch (e: Exception) { statusText.text = trf("Kamerafel: %s", e.message) }
         }, ContextCompat.getMainExecutor(this))
     }
 
@@ -1920,7 +2534,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     setRecordingUi(true)
                     refreshGuardService()
                     startLocation()
-                    statusText.text = when { sessionBuffer -> "● BUFFERT ${bufferMinutes()} MIN · SEGMENT $segmentIndex"; sessionSegmentMinutes > 0 -> "● REC · SEGMENT $segmentIndex"; else -> "● REC" }
+                    statusText.text = when { sessionBuffer -> trf("● BUFFERT %d MIN · SEGMENT %d", bufferMinutes(), segmentIndex); sessionSegmentMinutes > 0 -> trf("● REC · SEGMENT %d", segmentIndex); else -> "● REC" }
                     sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
                         sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_GAME)
                     }
@@ -1953,15 +2567,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
                                 sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_UI)
                             }
-                            statusText.text = "🅿 PARKERINGSVAKT PÅ"
+                            statusText.text = tr("🅿 PARKERINGSVAKT PÅ")
                         }
                         refreshGuardService()
                     }
                     if (!event.hasError()) lastVideoUri = event.outputResults.outputUri
                     statusText.text = when {
-                        event.hasError() -> "Inspelningsfel: ${event.error}"
-                        restart -> "● REC · SEGMENT ${segmentIndex + 1}"
-                        else -> "Video sparad i Movies/SpeedCamGPS"
+                        event.hasError() -> trf("Inspelningsfel: %s", event.error)
+                        restart -> trf("● REC · SEGMENT %d", segmentIndex + 1)
+                        else -> tr("Video sparad i Movies/SpeedCamGPS")
                     }
                     startLocation()
                     if (!event.hasError()) {
@@ -1978,7 +2592,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         val exported = handleFinalizedSegment(
                             sourceUri, stabilization, burnHud, keepOriginal, state, locked,
                             outputTagOverride = if (state.bufferOwned) "BUFFERT_${state.trigger.fileTag}" else null)
-                        if (!exported && !restart) statusText.text = "Video sparad utan omkodning"
+                        if (!exported && !restart) statusText.text = tr("Video sparad utan omkodning")
                     }
                     if (!restart) onBufferSessionEnded(state)
                     if (restart) startSegment()
@@ -2009,7 +2623,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     if (frontEvent is VideoRecordEvent.Finalize) {
                         frontRecording = null
                         if (frontEvent.hasError()) {
-                            if (sessionActive) statusText.text = "Selfievideo misslyckades: ${frontEvent.error}"
+                            if (sessionActive) statusText.text = trf("Selfievideo misslyckades: %s", frontEvent.error)
                         } else {
                             val frontUri = frontEvent.outputResults.outputUri
                             // Frontvideon får samma inbrända HUD som bakvideon,
@@ -2025,11 +2639,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         }
                     }
                 }
-        } catch (e: Exception) { statusText.text = "Selfie kunde inte startas: ${e.message}" }
+        } catch (e: Exception) { statusText.text = trf("Selfie kunde inte startas: %s", e.message) }
     }
 
     /**
-     * Extralinser ("Alla linser") segmenteras i samma takt som huvudlinsen
+     * Extralinser (tr("Alla linser")) segmenteras i samma takt som huvudlinsen
      * och exporteras med samma inbrända HUD, märkta med linstagg i filnamnet.
      */
     private fun startExtraSegments(stabilization: RecordingStabilizer.Strength, state: SegmentState) {
@@ -2053,7 +2667,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             extra.recording = null
                             if (event.hasError()) {
                                 if (sessionActive) {
-                                    statusText.text = "${extra.tag}-video misslyckades: ${event.error}"
+                                    statusText.text = trf("%s-video misslyckades: %s", extra.tag, event.error.toString())
                                 }
                             } else {
                                 val uri = event.outputResults.outputUri
@@ -2071,7 +2685,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         }
                     }
             } catch (e: Exception) {
-                statusText.text = "${extra.tag} kunde inte startas: ${e.message}"
+                statusText.text = trf("%s kunde inte startas: %s", extra.tag, e.message ?: "")
             }
         }
     }
@@ -2334,8 +2948,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 // tyst (v10.34). Försök en gång till enklare, märk annars
                 // originalet beständigt i filmlistan.
                 if (HudExportLogic.shouldRetryExport(burnHud, attempt)) {
-                    displayMessage = "HUD-export misslyckades – försöker igen " +
-                        "utan stabilisering/H.265"
+                    displayMessage = tr("HUD-export misslyckades – försöker igen utan stabilisering/H.265")
                     enqueueExport(
                         sourceUri, RecordingStabilizer.Strength.OFF, burnHud,
                         keepOriginal, state, locked,
@@ -2346,8 +2959,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     )
                 } else if (burnHud) {
                     markHudExportFailed(sourceUri, failed = true)
-                    displayMessage = "⚠ HUD kunde inte brännas in – originalet " +
-                        "finns kvar utan HUD (märkt i filmlistan)"
+                    displayMessage = tr("⚠ HUD kunde inte brännas in – originalet finns kvar utan HUD (märkt i filmlistan)")
                 }
             }
             // En fördröjd export kan ha passerat buffertfönstret: städa
@@ -2428,13 +3040,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
         }.onFailure {
-            Toast.makeText(this, "Kunde inte läsa filmerna", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, tr("Kunde inte läsa filmerna"), Toast.LENGTH_LONG).show()
         }
 
         if (videos.isEmpty()) {
-            AlertDialog.Builder(this).setTitle("Senaste filmerna")
-                .setMessage("Inga filmer sparade ännu. Dina inspelningar visas här.")
-                .setPositiveButton("Stäng", null).show()
+            AlertDialog.Builder(this).setTitle(tr("Senaste filmerna"))
+                .setMessage(tr("Inga filmer sparade ännu. Dina inspelningar visas här."))
+                .setPositiveButton(tr("Stäng"), null).show()
             return
         }
 
@@ -2452,8 +3064,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
         var dialog: AlertDialog? = null
         list.addView(TextView(this).apply {
-            text = "✓ HUD INBRÄND = film med inbränd HUD · ORIGINAL = utan HUD " +
-                "(exportkopian skapas efter inspelningen)"
+            text = tnote("film_legend")
             setTextColor(0xFFB8BDC7.toInt())
             textSize = 12f
             setPadding(dp(6), dp(4), dp(6), dp(8))
@@ -2470,7 +3081,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 else -> HudExportLogic.HudState.NONE
             }
             val badge = VideoLabelLogic.badge(
-                video.name, video.uri.toString() in lockedUris, hudState)
+                video.name, video.uri.toString() in lockedUris, hudState) { tr(it) }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2486,7 +3097,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 layoutParams = LinearLayout.LayoutParams(dp(96), dp(54)).apply { marginEnd = dp(12) }
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setBackgroundColor(0xFF23262D.toInt())
-                contentDescription = "Miniatyr för ${video.name}"
+                contentDescription = trf("Miniatyr för %s", video.name)
             }
             loadThumbnailAsync(thumbnail, video)
             val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -2506,9 +3117,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             list.addView(row)
         }
         val scroll = ScrollView(this).apply { addView(list) }
-        dialog = AlertDialog.Builder(this).setTitle("Senaste filmerna")
+        dialog = AlertDialog.Builder(this).setTitle(tr("Senaste filmerna"))
             .setView(scroll)
-            .setPositiveButton("Stäng", null)
+            .setPositiveButton(tr("Stäng"), null)
             .create()
         dialog.show()
     }
@@ -2568,7 +3179,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         videoView.setVideoURI(video.uri)
         val frame = FrameLayout(this).apply { addView(videoView, FrameLayout.LayoutParams(-1, dp(330))) }
         val dialog = AlertDialog.Builder(this).setTitle(video.name).setView(frame)
-            .setPositiveButton("Stäng", null).create()
+            .setPositiveButton(tr("Stäng"), null).create()
         dialog.setOnDismissListener { videoView.stopPlayback() }
         dialog.show()
         videoView.start()
@@ -2577,11 +3188,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     /** Val för en film i listan: spela, bevisklipp (Pro) eller dela. */
     private fun showVideoOptions(video: RecentVideo, locked: Boolean) {
         val evidenceLabel = when {
-            ProLogic.evidenceLocked(isPro()) -> "Skapa bevisklipp 🔒 PRO"
-            !locked -> "Skapa bevisklipp (kräver låst klipp 🔒)"
-            else -> "Skapa bevisklipp"
+            ProLogic.evidenceLocked(isPro()) -> tr("Skapa bevisklipp 🔒 PRO")
+            !locked -> tr("Skapa bevisklipp (kräver låst klipp 🔒)")
+            else -> tr("Skapa bevisklipp")
         }
-        val options = arrayOf("Spela upp", evidenceLabel, "Dela film")
+        val options = arrayOf(tr("Spela upp"), evidenceLabel, tr("Dela film"))
         AlertDialog.Builder(this).setTitle(video.name)
             .setItems(options) { _, index ->
                 when (index) {
@@ -2590,7 +3201,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     2 -> shareVideo(video.uri)
                 }
             }
-            .setNegativeButton("Stäng", null)
+            .setNegativeButton(tr("Stäng"), null)
             .show()
     }
 
@@ -2600,7 +3211,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(send, "Dela video till…"))
+        startActivity(Intent.createChooser(send, tr("Dela video till…")))
     }
 
     /**
@@ -2613,39 +3224,37 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      */
     private fun createEvidencePackage(video: RecentVideo, locked: Boolean) {
         if (ProLogic.evidenceLocked(isPro())) {
-            Toast.makeText(this, "Bevisklipp kräver SpeedCam Pro 🔒", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, tr("Bevisklipp kräver SpeedCam Pro 🔒"), Toast.LENGTH_LONG).show()
             showProScreen()
             return
         }
         if (!locked) {
             Toast.makeText(
                 this,
-                "Bevisklipp skapas från låsta klipp 🔒 – lås via SPARA, ryck " +
-                    "eller STOPPA BUFFERT först",
+                tr("Bevisklipp skapas från låsta klipp 🔒 – lås via SPARA, ryck eller STOPPA BUFFERT först"),
                 Toast.LENGTH_LONG,
             ).show()
             return
         }
-        Toast.makeText(this, "Skapar bevisklipp…", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, tr("Skapar bevisklipp…"), Toast.LENGTH_SHORT).show()
         thumbnailExecutor.execute {
             val result = runCatching { buildEvidencePackage(video) }
             runOnUiThread {
                 result.onSuccess { uris ->
                     AlertDialog.Builder(this)
-                        .setTitle("Bevisklipp klart ✓")
+                        .setTitle(tr("Bevisklipp klart ✓"))
                         .setMessage(
-                            "Paketet ligger i Download/SpeedCamGPS/Bevis/ med " +
-                                "film, rapport (rapport.html) och kontrollsumma."
+                            tr("Paketet ligger i Download/SpeedCamGPS/Bevis/ med film, rapport (rapport.html) och kontrollsumma.")
                         )
-                        .setNegativeButton("Stäng", null)
-                        .setPositiveButton("Dela paket") { _, _ ->
+                        .setNegativeButton(tr("Stäng"), null)
+                        .setPositiveButton(tr("Dela paket")) { _, _ ->
                             shareEvidencePackage(uris)
                         }
                         .show()
                 }.onFailure {
                     Toast.makeText(
                         this,
-                        "Bevisklippet kunde inte skapas: ${it.message ?: "okänt fel"}",
+                        trf("Bevisklippet kunde inte skapas: %s", it.message ?: tr("okänt fel")),
                         Toast.LENGTH_LONG,
                     ).show()
                 }
@@ -2813,14 +3422,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(send, "Dela bevisklipp till…"))
+        startActivity(Intent.createChooser(send, tr("Dela bevisklipp till…")))
     }
 
     /** Uses Android Sharesheet: the receiving social app controls whether it accepts/uploads the file. */
     private fun shareLatestVideo() {
         val uri = lastVideoUri
         if (uri == null) {
-            Toast.makeText(this, "Spela in och spara en video först", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, tr("Spela in och spara en video först"), Toast.LENGTH_LONG).show()
             return
         }
         val send = Intent(Intent.ACTION_SEND).apply {
@@ -2828,7 +3437,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(send, "Dela video till…"))
+        startActivity(Intent.createChooser(send, tr("Dela video till…")))
     }
 
     /** Stores destination configuration only. RTMP encoding and transport are NOT implemented yet. */
@@ -2839,24 +3448,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val platforms = arrayOf("Facebook", "TikTok", "Instagram", "Annan RTMPS")
         platform.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, platforms)
         platform.setSelection(platforms.indexOf(prefs.getString("platform", "Facebook")).coerceAtLeast(0))
-        val url = EditText(this).apply { hint = "RTMPS-serveradress"; setSingleLine(true); setText(prefs.getString("url", "")) }
+        val url = EditText(this).apply { hint = tr("RTMPS-serveradress"); setSingleLine(true); setText(prefs.getString("url", "")) }
         val key = EditText(this).apply {
-            hint = "Streamnyckel (anges vid sändning)"
+            hint = tr("Streamnyckel (anges vid sändning)")
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        layout.addView(TextView(this).apply { text = "Plattform (kräver egen åtkomst till live-streamnyckel)" })
+        layout.addView(TextView(this).apply { text = tr("Plattform (kräver egen åtkomst till live-streamnyckel)") })
         layout.addView(platform)
         layout.addView(url)
         layout.addView(key)
-        layout.addView(TextView(this).apply { text = "OBS: Här sparas bara serveradressen och plattformen. Live-sändning är inte implementerad. Streamnyckeln sparas inte." })
-        AlertDialog.Builder(this).setTitle("Livestreaming – förberedelser")
+        layout.addView(TextView(this).apply { text = tnote("note_live") })
+        AlertDialog.Builder(this).setTitle(tr("Livestreaming – förberedelser"))
             .setView(layout)
-            .setNegativeButton("Avbryt", null)
-            .setPositiveButton("Spara inställningar") { _, _ ->
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara inställningar")) { _, _ ->
                 prefs.edit().putString("platform", platforms[platform.selectedItemPosition])
                     .putString("url", url.text.toString().trim()).apply()
                 key.text.clear()
-                Toast.makeText(this, "Inställningar sparade. Livesändning kommer i senare version.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, tr("Inställningar sparade. Livesändning kommer i senare version."), Toast.LENGTH_LONG).show()
             }.show()
     }
 
@@ -2882,7 +3491,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun toggleBlackScreen() {
         if (recording == null) {
-            Toast.makeText(this, "Starta inspelningen först", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("Starta inspelningen först"), Toast.LENGTH_SHORT).show()
             return
         }
         if (blackScreenEnabled) { restoreCameraScreen(); return }
@@ -2919,7 +3528,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun saveBufferEvent(incident: Boolean) {
         if (!sessionBuffer || recording == null) {
             if (!incident) Toast.makeText(this,
-                "SPARA gäller under buffertinspelning", Toast.LENGTH_SHORT).show()
+                tr("SPARA gäller under buffertinspelning"), Toast.LENGTH_SHORT).show()
             return
         }
         if (bufferSaveActive) return
@@ -2936,11 +3545,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             state.locked = true
             if (incident) state.trigger = TriggerLogic.upgradedForIncident(state.trigger)
         }
-        statusText.text = "🔒 SPARAR BUFFERT +10s"
+        statusText.text = tr("🔒 SPARAR BUFFERT +10s")
         Toast.makeText(this,
-            "Buffert sparad 🔒 ($lockedCount segment) – spelar in 10 sekunder till",
+            trf("Buffert sparad 🔒 (%d segment) – spelar in 10 sekunder till", lockedCount),
             Toast.LENGTH_LONG).show()
-        RecordingService.start(this, "🔒 Buffert sparad – +10 s")
+        RecordingService.start(this, tr("🔒 Buffert sparad – +10 s"))
         incidentStopAt = SystemClock.elapsedRealtime() + BufferLogic.POST_EVENT_MS
         val tick = object : Runnable {
             override fun run() {
@@ -2955,9 +3564,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     recording?.stop()
                     frontRecording?.stop()
                     stopExtraRecordings()
-                    statusText.text = "● BUFFERT ${bufferMinutes()} MIN · SPARAT 🔒"
+                    statusText.text = trf("● BUFFERT %d MIN · SPARAT 🔒", bufferMinutes())
                 } else {
-                    statusText.text = "🔒 SPARAR +10s · ${remaining}s"
+                    statusText.text = trf("🔒 SPARAR +10s · %ds", remaining)
                     incidentHandler.postDelayed(this, 1000L)
                 }
             }
@@ -2983,8 +3592,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
         releaseDeferredLockedExports()
         incidentStopAt = SystemClock.elapsedRealtime() + 10_000L
-        Toast.makeText(this, "Kraftigt ryck – segment låst 🔒 Videon avslutas om 10 sekunder", Toast.LENGTH_LONG).show()
-        RecordingService.start(this, "🔒 Incident – segment låst, stoppar om 10 s")
+        Toast.makeText(this, tr("Kraftigt ryck – segment låst 🔒 Videon avslutas om 10 sekunder"), Toast.LENGTH_LONG).show()
+        RecordingService.start(this, tr("🔒 Incident – segment låst, stoppar om 10 s"))
         val tick = object : Runnable {
             override fun run() {
                 if (recording == null) { cancelIncidentCountdown(); return }
@@ -2994,7 +3603,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     incidentStopAt = 0L
                     stopRecording()
                 } else {
-                    statusText.text = "● REC 🔒 STOPP OM ${remaining}s"
+                    statusText.text = trf("● REC 🔒 STOPP OM %ds", remaining)
                     incidentHandler.postDelayed(this, 1000L)
                 }
             }
@@ -3020,7 +3629,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             when (BufferLogic.incidentAction(kind)) {
                 BufferLogic.IncidentAction.EXTEND_PARKING -> {
                     scheduleParkingStop()
-                    statusText.text = "🅿 Nytt ryck – förlänger inspelningen"
+                    statusText.text = tr("🅿 Nytt ryck – förlänger inspelningen")
                 }
                 BufferLogic.IncidentAction.SAVE_BUFFER_PLUS_10S -> saveBufferEvent(incident = true)
                 BufferLogic.IncidentAction.LOCK_AND_STOP_AFTER_10S -> startIncidentCountdown()
@@ -3037,9 +3646,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         segmentStore.lockWindow(state.startedWallMs - sessionSegmentMs)
                     }
                     releaseDeferredLockedExports()
-                    statusText.text = "● REC 🔒 Incident låst – inspelningen fortsätter"
+                    statusText.text = tr("● REC 🔒 Incident låst – inspelningen fortsätter")
                     Toast.makeText(this,
-                        "Kraftigt ryck – segment låst 🔒 Inspelningen fortsätter tills du stoppar den",
+                        tr("Kraftigt ryck – segment låst 🔒 Inspelningen fortsätter tills du stoppar den"),
                         Toast.LENGTH_LONG).show()
                 }
             }
@@ -3051,8 +3660,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     /** Parkeringsevent: starta inspelning, lås segmentet, stoppa efter 30 s utan nytt ryck. */
     private fun startParkingEventRecording() {
         val time = java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date())
-        lastParkingEventText = "Ryck registrerat kl. $time – segment låst 🔒"
-        Toast.makeText(this, "🅿 Kraftigt ryck – spelar in och låser segmentet", Toast.LENGTH_LONG).show()
+        lastParkingEventText = trf("Ryck registrerat kl. %s – segment låst 🔒", time)
+        Toast.makeText(this, tr("🅿 Kraftigt ryck – spelar in och låser segmentet"), Toast.LENGTH_LONG).show()
         currentSegmentLocked = true
         startRecording(autoStarted = false, parkingEvent = true)
         // startSegment nollställer låset för nya segment; sätt det igen för detta.
@@ -3093,7 +3702,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val values = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, "SpeedCam_GPS_$segmentEndMs.csv"); put(MediaStore.Downloads.MIME_TYPE, "text/csv"); put(MediaStore.Downloads.RELATIVE_PATH, "Download/SpeedCamGPS") }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
             contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(samples.joinToString("\n")) }
-        } catch (e: Exception) { statusText.text = "Video sparad; GPS-logg kunde inte sparas" }
+        } catch (e: Exception) { statusText.text = tr("Video sparad; GPS-logg kunde inte sparas") }
     }
     override fun onDestroy() {
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
