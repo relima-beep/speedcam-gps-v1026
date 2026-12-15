@@ -157,6 +157,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var incidentCountdown: Runnable? = null
     // Dashcam-session: segment, loop och incidentlås (v10.27).
     private val segmentStore by lazy { SegmentStore(applicationContext) }
+    // SpeedCam Pro (v10.35): köp via Google Play + testupplåsning.
+    private val billingManager by lazy {
+        BillingManager(applicationContext) { purchased ->
+            runOnUiThread {
+                if (purchased) {
+                    Toast.makeText(this, "SpeedCam Pro är aktivt ✓", Toast.LENGTH_LONG).show()
+                    if (recording == null) bindCamera()
+                }
+                updateHud()
+            }
+        }
+    }
     private val segmentHandler = Handler(Looper.getMainLooper())
     private var segmentTimer: Runnable? = null
     private var sessionActive = false
@@ -294,8 +306,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             if (::miniMap.isInitialized) miniMap.update(loc.latitude, loc.longitude, if (loc.hasBearing()) loc.bearing else null)
             if (recording != null) {
                  val elapsed = SystemClock.elapsedRealtime() - startElapsed
-locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.longitude, kmh, loc.accuracy))
                 val g = if (::gForceView.isInitialized) gForceView.currentMagnitudeG else 0f
+                // G-kraft i CSV:n (v10.35) så bevisklipp kan redovisa toppen.
+                locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.longitude, kmh, loc.accuracy, g))
                 hudSamples.add(SpeedCamHudSample(elapsed, loc.latitude, loc.longitude, kmh ?: Double.NaN, g))
             }
         }
@@ -583,10 +596,12 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         if (Build.VERSION.SDK_INT >= 33) permissions += Manifest.permission.POST_NOTIFICATIONS
         permissionLauncher.launch(permissions.toTypedArray())
         refreshGuardService()
+        // Verifiera Pro-köp mot Google Play (cachen gäller offline).
+        billingManager.start()
     }
 
     private fun setRecordingUi(active: Boolean) {
-        recordButton.text = when { active && sessionBuffer -> "STOPPA BUFFERT"; active -> "STOPPA INSPELNING"; bufferModeEnabled() -> "STARTA BUFFERT (2 MIN)"; else -> "STARTA INSPELNING" }
+        recordButton.text = when { active && sessionBuffer -> "STOPPA BUFFERT"; active -> "STOPPA INSPELNING"; bufferModeEnabled() -> "STARTA BUFFERT (${bufferMinutes()} MIN)"; else -> "STARTA INSPELNING" }
         recordButton.background = rounded(
             Color.parseColor(if (active) "#8D2431" else "#D8323F"),
             dp(18).toFloat()
@@ -623,7 +638,8 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             "Senaste filmerna",
             "Dela senaste video",
             "Livestream-inställningar",
-            "Svart skärm under inspelning"
+            "Svart skärm under inspelning",
+            if (isPro()) "SpeedCam Pro ✓" else "SpeedCam Pro 🔒"
         )
         AlertDialog.Builder(this).setTitle("Inställningar")
             .setItems(options) { _, index -> when (index) {
@@ -637,6 +653,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                 7 -> shareLatestVideo()
                 8 -> showLiveSettings()
                 9 -> toggleBlackScreen()
+                10 -> showProScreen()
             } }.setNegativeButton("Stäng", null).show()
     }
 
@@ -701,14 +718,31 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             textSize = 16f
         }
         val bufferCheck = android.widget.CheckBox(this).apply {
-            text = "Buffertinspelning 2 min (raderar automatiskt om inget händer)"
+            text = "Buffertinspelning (raderar automatiskt om inget händer)"
             isChecked = prefs.getBoolean("buffer_mode", true)
             textSize = 16f
         }
+        val pro = isPro()
+        val bufferMinuteChoices = ProLogic.BUFFER_MINUTE_CHOICES
+        val bufferSpinner = android.widget.Spinner(this).apply {
+            adapter = android.widget.ArrayAdapter(
+                this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                arrayOf(
+                    "Buffert 2 minuter",
+                    ProLogic.lockLabel(
+                        "Buffert 5 minuter",
+                        ProLogic.bufferChoiceLocked(ProLogic.PRO_BUFFER_MINUTES, pro),
+                    ),
+                ),
+            )
+            setSelection(
+                bufferMinuteChoices.indexOf(bufferMinutesPref()).coerceAtLeast(0))
+        }
         val note = TextView(this).apply {
             text = "Buffertläget spelar in kontinuerligt i 30-sekunderssegment och raderar " +
-                "buffertsegment äldre än 2 minuter. Vid ordentligt ryck eller tryck på SPARA " +
-                "låses upp till 2 minuter före plus 10 sekunder efter, och bufferten fortsätter. " +
+                "buffertsegment äldre än vald buffertlängd (2 minuter gratis, " +
+                "5 minuter med Pro). Vid ordentligt ryck eller tryck på SPARA " +
+                "låses upp till buffertlängden före plus 10 sekunder efter, och bufferten fortsätter. " +
                 "Olåsta buffertsegment omkodas inte med HUD förrän de låses eller du stoppar " +
                 "bufferten själv, så lång körning bygger ingen exportkö. " +
                 "Manuell inspelning utan buffert stoppas aldrig automatiskt av ett ryck. " +
@@ -729,6 +763,8 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             addView(loopSpinner)
             addView(warningCheck)
             addView(bufferCheck)
+            addView(TextView(this@MainActivity).apply { text = "Buffertlängd" })
+            addView(bufferSpinner)
             addView(note)
         }
         AlertDialog.Builder(this)
@@ -736,14 +772,29 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             .setView(layout)
             .setNegativeButton("Avbryt", null)
             .setPositiveButton("Spara") { _, _ ->
-                prefs.edit()
+                // Buffert 5 min kräver Pro; låst val sparas inte (v10.35).
+                val chosenBufferMinutes =
+                    bufferMinuteChoices[bufferSpinner.selectedItemPosition]
+                val bufferLocked = ProLogic.bufferChoiceLocked(chosenBufferMinutes, pro)
+                val editor = prefs.edit()
                     .putInt(SettingsLogic.KEY_SEGMENT_MINUTES, segmentChoices[segmentSpinner.selectedItemPosition])
                     .putInt(SettingsLogic.KEY_LOOP_LIMIT_GB, loopChoices[loopSpinner.selectedItemPosition])
                     .putBoolean(SettingsLogic.KEY_SPEED_WARNING, warningCheck.isChecked)
                     .putBoolean("buffer_mode", bufferCheck.isChecked)
-                    .apply()
-                Toast.makeText(this, "Dashcam-inställningar sparade", Toast.LENGTH_SHORT).show()
+                if (!bufferLocked) editor.putInt("buffer_minutes", chosenBufferMinutes)
+                editor.apply()
                 updateHud()
+                setRecordingUi(recording != null)
+                if (bufferLocked) {
+                    Toast.makeText(
+                        this,
+                        "Buffert 5 minuter kräver SpeedCam Pro 🔒",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    showProScreen()
+                } else {
+                    Toast.makeText(this, "Dashcam-inställningar sparade", Toast.LENGTH_SHORT).show()
+                }
             }
             .show()
     }
@@ -997,8 +1048,13 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     private fun stabilizationMode(): StabilizationMode =
         StabilizationMode.fromPref(videoPrefs().getInt("stabilization_mode", 2))
 
-    private fun lensMode(): LensMode =
+    /** Sparat linsval, även om det ligger över gratisgränsen. */
+    private fun rawLensMode(): LensMode =
         LensMode.fromPref(videoPrefs().getInt("lens_mode", 0))
+
+    /** Effektivt linsläge: Alla linser kräver Pro (v10.35). */
+    private fun lensMode(): LensMode =
+        ProLogic.effectiveLensMode(rawLensMode(), isPro())
 
     private fun focusMode(): FocusMode =
         FocusMode.fromPref(videoPrefs().getInt("focus_mode", 0))
@@ -1140,11 +1196,26 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             arrayOf("Digital styrka: av (medel används)", "Digital styrka: låg",
                 "Digital styrka: medel", "Digital styrka: hög"),
             RecordingStabilizer.get(this).ordinal)
+        val pro = isPro()
         val lensSpinner = spinner(
-            arrayOf("Vald lins", "Alla linser samtidigt (egna filer)", "Auto: bästa linsen"),
-            lensMode().ordinal)
+            arrayOf(
+                "Vald lins",
+                ProLogic.lockLabel(
+                    "Alla linser samtidigt (egna filer)",
+                    ProLogic.lensModeLocked(LensMode.ALL, pro),
+                ),
+                "Auto: bästa linsen",
+            ),
+            rawLensMode().ordinal)
         val qualitySpinner = spinner(
-            arrayOf("Standard (enligt videokvalitet)", "Hög (1080p)", "Max (4K om telefonen klarar)"),
+            arrayOf(
+                "Standard (enligt videokvalitet)",
+                "Hög (1080p)",
+                ProLogic.lockLabel(
+                    "Max (4K om telefonen klarar)",
+                    ProLogic.qualityLocked(RecordingQualityLevel.MAX, pro),
+                ),
+            ),
             RecordingQualityLevel.fromPref(prefs.getInt("quality_level", 1)).ordinal)
         val focusSpinner = spinner(
             arrayOf("Mitten (kontinuerlig) + tryck för fokus", "Auto (kamerans vanliga) + tryck för fokus"),
@@ -1182,16 +1253,32 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             .setView(layout)
             .setNegativeButton("Avbryt", null)
             .setPositiveButton("Spara") { _, _ ->
-                prefs.edit()
+                // Låsta Pro-val sparas inte utan Pro; tidigare val behålls
+                // och Pro-skärmen visas i stället (v10.35).
+                val chosenLens = LensMode.fromPref(lensSpinner.selectedItemPosition)
+                val chosenQuality =
+                    RecordingQualityLevel.fromPref(qualitySpinner.selectedItemPosition)
+                val lensLocked = ProLogic.lensModeLocked(chosenLens, pro)
+                val qualityLocked = ProLogic.qualityLocked(chosenQuality, pro)
+                val editor = prefs.edit()
                     .putInt("stabilization_mode", stabilizationSpinner.selectedItemPosition)
-                    .putInt("lens_mode", lensSpinner.selectedItemPosition)
-                    .putInt("quality_level", qualitySpinner.selectedItemPosition)
                     .putInt("focus_mode", focusSpinner.selectedItemPosition)
-                    .apply()
+                if (!lensLocked) editor.putInt("lens_mode", chosenLens.ordinal)
+                if (!qualityLocked) editor.putInt("quality_level", chosenQuality.ordinal)
+                editor.apply()
                 getSharedPreferences("recording_stabilizer", MODE_PRIVATE).edit()
                     .putInt("strength", digitalSpinner.selectedItemPosition).apply()
                 if (recording == null) bindCamera()
-                Toast.makeText(this, "Kamerainställningar sparade", Toast.LENGTH_SHORT).show()
+                if (lensLocked || qualityLocked) {
+                    Toast.makeText(
+                        this,
+                        "Det valet kräver SpeedCam Pro 🔒",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    showProScreen()
+                } else {
+                    Toast.makeText(this, "Kamerainställningar sparade", Toast.LENGTH_SHORT).show()
+                }
             }
             .show()
     }
@@ -1214,7 +1301,11 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         if (isMain) activeStabilizationLabel = stabilization.label
         val previewBuilder = Preview.Builder()
         val legacyHd = videoPrefs().getString("recording_quality", "fhd") == "hd"
-        val qualityLevel = RecordingQualityLevel.fromPref(videoPrefs().getInt("quality_level", 1))
+        // Max/4K kräver Pro; sparat Max utan Pro spelas in i Hög (v10.35).
+        val qualityLevel = ProLogic.effectiveQuality(
+            RecordingQualityLevel.fromPref(videoPrefs().getInt("quality_level", 1)),
+            isPro(),
+        )
         val (selectedQuality, fallbackFloor) = when (QualityLogic.targetLevel(qualityLevel, legacyHd)) {
             0 -> Quality.HD to Quality.SD
             2 -> Quality.UHD to Quality.FHD
@@ -1368,6 +1459,142 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     }
 
     private fun videoPrefs() = getSharedPreferences(SettingsLogic.PREFS_NAME, MODE_PRIVATE)
+
+    // ---- SpeedCam Pro (v10.35) ----
+
+    /** Testupplåsning under utveckling; ska döljas/tas bort före Play-publicering. */
+    private fun proTestUnlock(): Boolean =
+        videoPrefs().getBoolean("pro_test_unlock", false)
+
+    private fun proEntitlement(): ProLogic.Entitlement = ProLogic.Entitlement(
+        purchased = billingManager.isPurchasedCached(),
+        testUnlock = proTestUnlock(),
+    )
+
+    private fun isPro(): Boolean = proEntitlement().isPro
+
+    /** Sparat buffertval i minuter (2 gratis, 5 Pro). */
+    private fun bufferMinutesPref(): Int =
+        ProLogic.normalizedBufferMinutes(videoPrefs().getInt("buffer_minutes", 2))
+
+    /** Effektiv buffertlängd: 5 min utan Pro används som 2 min. */
+    private fun bufferMinutes(): Int =
+        ProLogic.effectiveBufferMinutes(bufferMinutesPref(), isPro())
+
+    private fun bufferMs(): Long =
+        ProLogic.effectiveBufferMs(bufferMinutesPref(), isPro())
+
+    /**
+     * Pro-skärmen: vad Pro ger, köp/återställ via Google Play och
+     * testupplåsning för utveckling. Riktig betalning kräver Play-konto
+     * och produkten "speedcam_pro" i Play Console (docs/PRO.md) – fram
+     * till dess säger köpknappen det rakt ut.
+     */
+    private fun showProScreen() {
+        val entitlement = proEntitlement()
+        val price = billingManager.formattedPrice
+        val statusLine = when {
+            entitlement.purchased -> "Status: SpeedCam Pro är aktivt (köpt) ✓"
+            entitlement.testUnlock ->
+                "Status: Pro upplåst via testupplåsning (utveckling) ✓"
+            else -> "Status: Gratisversion"
+        }
+        val aboveLimit = !entitlement.isPro && ProLogic.savedSettingsAboveFreeLimit(
+            RecordingQualityLevel.fromPref(videoPrefs().getInt("quality_level", 1)),
+            LensMode.fromPref(videoPrefs().getInt("lens_mode", 0)),
+            bufferMinutesPref(),
+        )
+        val info = TextView(this).apply {
+            text = statusLine + "\n\n" +
+                "Pro låser upp:\n" +
+                "• Max-kvalitet (4K om telefonen klarar)\n" +
+                "• Alla linser samtidigt (egna filer per lins)\n" +
+                "• Buffert 5 minuter (gratis: 2 minuter)\n" +
+                "• Bevisklipp: paket med film, rapport, rutt och " +
+                "SHA-256-kontrollsumma från ett låst klipp\n\n" +
+                "Gratis ingår som förut: upp till 1080p, en baklins + front, " +
+                "buffert 2 minuter, HUD-inbränning, fokus och fartkameror.\n\n" +
+                (if (price != null) "Pris: $price (engångsköp via Google Play)."
+                else "Pris visas här när Pro-produkten är skapad i Google Play Console.") +
+                if (aboveLimit) {
+                    "\n\nDina sparade val ligger över gratisgränsen. De behålls " +
+                        "i inställningarna men används på gratisnivå tills " +
+                        "Pro aktiveras – då gäller de igen automatiskt."
+                } else ""
+            textSize = 15f
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+        }
+        var dialog: AlertDialog? = null
+        fun actionButton(label: String, action: () -> Unit) = Button(this).apply {
+            text = label
+            setOnClickListener { action() }
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(info)
+            if (!entitlement.purchased) {
+                addView(actionButton(
+                    if (price != null) "Köp SpeedCam Pro – $price" else "Köp SpeedCam Pro"
+                ) {
+                    billingManager.launchPurchase(this@MainActivity) { error ->
+                        Toast.makeText(this@MainActivity, error, Toast.LENGTH_LONG).show()
+                    }
+                })
+                addView(actionButton("Återställ köp") {
+                    billingManager.restorePurchases { owned, error ->
+                        runOnUiThread {
+                            when {
+                                owned -> {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "SpeedCam Pro återställt ✓", Toast.LENGTH_LONG,
+                                    ).show()
+                                    dialog?.dismiss()
+                                    if (recording == null) bindCamera()
+                                }
+                                error != null -> Toast.makeText(
+                                    this@MainActivity, error, Toast.LENGTH_LONG,
+                                ).show()
+                                else -> Toast.makeText(
+                                    this@MainActivity,
+                                    "Inget Pro-köp hittades på det här Google-kontot",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        }
+                    }
+                })
+            }
+            // Utveckling: lås upp allt utan köp så Oleg kan testa Pro.
+            // Ska tas bort/döljas före publicering på Google Play.
+            addView(actionButton(
+                if (entitlement.testUnlock) {
+                    "Stäng av testupplåsning (utveckling)"
+                } else {
+                    "Testupplåsning (utveckling)"
+                }
+            ) {
+                val nowOn = !proTestUnlock()
+                videoPrefs().edit().putBoolean("pro_test_unlock", nowOn).apply()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (nowOn) "Pro testupplåst ✓ (utveckling)"
+                    else "Testupplåsning avstängd",
+                    Toast.LENGTH_LONG,
+                ).show()
+                dialog?.dismiss()
+                if (recording == null) bindCamera()
+                setRecordingUi(recording != null)
+            })
+        }
+        val scroll = ScrollView(this).apply { addView(layout) }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("SpeedCam Pro")
+            .setView(scroll)
+            .setNegativeButton("Stäng", null)
+            .create()
+        dialog.show()
+    }
 
     private fun showVideoQualitySettings() {
         val isHd = videoPrefs().getString("recording_quality", "fhd") == "hd"
@@ -1658,7 +1885,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     setRecordingUi(true)
                     refreshGuardService()
                     startLocation()
-                    statusText.text = when { sessionBuffer -> "● BUFFERT 2 MIN · SEGMENT $segmentIndex"; sessionSegmentMinutes > 0 -> "● REC · SEGMENT $segmentIndex"; else -> "● REC" }
+                    statusText.text = when { sessionBuffer -> "● BUFFERT ${bufferMinutes()} MIN · SEGMENT $segmentIndex"; sessionSegmentMinutes > 0 -> "● REC · SEGMENT $segmentIndex"; else -> "● REC" }
                     sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
                         sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_GAME)
                     }
@@ -1898,11 +2125,12 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     private fun cleanupExpiredBuffer() {
         val expiredPending = BufferLogic.pendingExpired(
             deferredBufferExports.map { it.pending }, System.currentTimeMillis(),
+            bufferMs(),
         ).map { it.uri }.toSet()
         if (expiredPending.isNotEmpty()) {
             deferredBufferExports.removeAll { it.sourceUri.toString() in expiredPending }
         }
-        segmentStore.deleteExpiredBuffer()
+        segmentStore.deleteExpiredBuffer(bufferMs = bufferMs())
     }
 
     /** Släpper väntande buffertsegment som nu är låsta till HUD-export. */
@@ -1938,6 +2166,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         if (!state.bufferOwned && deferredBufferExports.isEmpty()) return
         val keep = BufferLogic.pendingToKeepOnSessionStop(
             deferredBufferExports.map { it.pending }, System.currentTimeMillis(),
+            bufferMs(),
         ).map { it.uri }.toSet()
         val toExport = deferredBufferExports.filter { it.sourceUri.toString() in keep }
         deferredBufferExports.clear()
@@ -2177,7 +2406,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                 isFocusable = true
                 setOnClickListener {
                     dialog?.dismiss()
-                    playVideoInsideApp(video)
+                    showVideoOptions(video, video.uri.toString() in lockedUris)
                 }
             }
             val thumbnail = ImageView(this).apply {
@@ -2270,6 +2499,205 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         dialog.setOnDismissListener { videoView.stopPlayback() }
         dialog.show()
         videoView.start()
+    }
+
+    /** Val för en film i listan: spela, bevisklipp (Pro) eller dela. */
+    private fun showVideoOptions(video: RecentVideo, locked: Boolean) {
+        val evidenceLabel = when {
+            ProLogic.evidenceLocked(isPro()) -> "Skapa bevisklipp 🔒 PRO"
+            !locked -> "Skapa bevisklipp (kräver låst klipp 🔒)"
+            else -> "Skapa bevisklipp"
+        }
+        val options = arrayOf("Spela upp", evidenceLabel, "Dela film")
+        AlertDialog.Builder(this).setTitle(video.name)
+            .setItems(options) { _, index ->
+                when (index) {
+                    0 -> playVideoInsideApp(video)
+                    1 -> createEvidencePackage(video, locked)
+                    2 -> shareVideo(video.uri)
+                }
+            }
+            .setNegativeButton("Stäng", null)
+            .show()
+    }
+
+    private fun shareVideo(uri: android.net.Uri) {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(send, "Dela video till…"))
+    }
+
+    /**
+     * Bevisklipp (v10.35, Pro): kopierar ett låst klipp till
+     * Download/SpeedCamGPS/Bevis/<datum-tid>/ tillsammans med en
+     * HTML-rapport (tidsstämpel, GPS start/slut, max-/snittshastighet,
+     * G-kraftstopp, ruttbild och SHA-256 av videofilen) och telemetri-
+     * CSV:n om den hittas. Saknas telemetri säger rapporten det rakt ut.
+     * Körs i bakgrunden; resultatet kan delas direkt.
+     */
+    private fun createEvidencePackage(video: RecentVideo, locked: Boolean) {
+        if (ProLogic.evidenceLocked(isPro())) {
+            Toast.makeText(this, "Bevisklipp kräver SpeedCam Pro 🔒", Toast.LENGTH_LONG).show()
+            showProScreen()
+            return
+        }
+        if (!locked) {
+            Toast.makeText(
+                this,
+                "Bevisklipp skapas från låsta klipp 🔒 – lås via SPARA, ryck " +
+                    "eller STOPPA BUFFERT först",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        Toast.makeText(this, "Skapar bevisklipp…", Toast.LENGTH_SHORT).show()
+        thumbnailExecutor.execute {
+            val result = runCatching { buildEvidencePackage(video) }
+            runOnUiThread {
+                result.onSuccess { uris ->
+                    AlertDialog.Builder(this)
+                        .setTitle("Bevisklipp klart ✓")
+                        .setMessage(
+                            "Paketet ligger i Download/SpeedCamGPS/Bevis/ med " +
+                                "film, rapport (rapport.html) och kontrollsumma."
+                        )
+                        .setNegativeButton("Stäng", null)
+                        .setPositiveButton("Dela paket") { _, _ ->
+                            shareEvidencePackage(uris)
+                        }
+                        .show()
+                }.onFailure {
+                    Toast.makeText(
+                        this,
+                        "Bevisklippet kunde inte skapas: ${it.message ?: "okänt fel"}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    /** Bygger paketet; returnerar URI:er för delning (film, rapport, ev. CSV). */
+    private fun buildEvidencePackage(video: RecentVideo): List<android.net.Uri> {
+        val createdAtMs = System.currentTimeMillis()
+        val relativePath =
+            "Download/SpeedCamGPS/Bevis/${EvidenceLogic.folderName(createdAtMs)}"
+
+        fun insertDownload(name: String, mimeType: String): android.net.Uri {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+            }
+            return contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("kunde inte skapa $name")
+        }
+
+        // Kopiera filmen och räkna kontrollsumman på samma ström.
+        val videoCopyUri = insertDownload(video.name, "video/mp4")
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var copiedBytes = 0L
+        val input = contentResolver.openInputStream(video.uri)
+            ?: throw IllegalStateException("kunde inte läsa filmen")
+        input.use { source ->
+            val output = contentResolver.openOutputStream(videoCopyUri)
+                ?: throw IllegalStateException("kunde inte skriva filmkopian")
+            output.use { sink ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = source.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                    sink.write(buffer, 0, read)
+                    copiedBytes += read
+                }
+            }
+        }
+        val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+
+        // Telemetri: CSV:n vars sluttid ligger närmast filmens sluttid.
+        val csv = findTelemetryCsv(video.dateAddedSeconds * 1000L)
+        val points = csv?.second?.let { EvidenceLogic.parseCsv(it) } ?: emptyList()
+        val stats = EvidenceLogic.stats(points)
+        val report = EvidenceLogic.reportHtml(
+            videoFileName = video.name,
+            videoSizeBytes = copiedBytes,
+            videoDurationMs = video.durationMs,
+            sha256 = sha256,
+            createdAtMs = createdAtMs,
+            stats = stats,
+            points = points,
+        )
+        val reportUri = insertDownload("rapport.html", "text/html")
+        contentResolver.openOutputStream(reportUri)?.bufferedWriter()?.use {
+            it.write(report)
+        } ?: throw IllegalStateException("kunde inte skriva rapporten")
+
+        val uris = mutableListOf(videoCopyUri, reportUri)
+        if (csv != null) {
+            val csvUri = insertDownload("telemetri.csv", "text/csv")
+            contentResolver.openOutputStream(csvUri)?.bufferedWriter()?.use {
+                it.write(csv.second)
+            }
+            uris += csvUri
+        }
+        return uris
+    }
+
+    /**
+     * Hittar telemetri-CSV:n för en film i Download/SpeedCamGPS.
+     * Returnerar (filnamn, innehåll) eller null om ingen CSV matchar
+     * filmens sluttid tillräckligt nära.
+     */
+    private fun findTelemetryCsv(videoEndMs: Long): Pair<String, String>? {
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val candidates = mutableListOf<Pair<String, android.net.Uri>>()
+        runCatching {
+            contentResolver.query(
+                collection,
+                arrayOf(
+                    MediaStore.Downloads._ID,
+                    MediaStore.Downloads.DISPLAY_NAME,
+                    MediaStore.Downloads.RELATIVE_PATH,
+                ),
+                "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
+                arrayOf("Download/SpeedCamGPS%"),
+                null,
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+                val pathCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.RELATIVE_PATH)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol) ?: continue
+                    val path = cursor.getString(pathCol) ?: continue
+                    // Bara telemetri i huvudmappen, inte gamla bevipaket.
+                    if (!path.trimEnd('/').endsWith("Download/SpeedCamGPS")) continue
+                    if (EvidenceLogic.csvMillis(name) == null) continue
+                    candidates += name to android.content.ContentUris.withAppendedId(
+                        collection, cursor.getLong(idCol))
+                }
+            }
+        }
+        val bestName = EvidenceLogic.nearestCsvName(
+            candidates.map { it.first }, videoEndMs,
+        ) ?: return null
+        val bestUri = candidates.first { it.first == bestName }.second
+        val text = runCatching {
+            contentResolver.openInputStream(bestUri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull() ?: return null
+        return bestName to text
+    }
+
+    private fun shareEvidencePackage(uris: List<android.net.Uri>) {
+        val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(send, "Dela bevisklipp till…"))
     }
 
     /** Uses Android Sharesheet: the receiving social app controls whether it accepts/uploads the file. */
@@ -2383,7 +2811,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         // Sent avslutade front-/extralinsfiler från fönstret ska också
         // låsas och HUD-exporteras när de avslutas (v10.34).
         lastBufferLockEventMs = System.currentTimeMillis()
-        val lockedCount = segmentStore.lockBufferWindow()
+        val lockedCount = segmentStore.lockBufferWindow(bufferMs = bufferMs())
         // De låsta föregående segmenten får sin HUD-export nu (v10.32);
         // det pågående +10 s-segmentet exporteras när det avslutas låst.
         releaseDeferredLockedExports()
@@ -2411,7 +2839,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     recording?.stop()
                     frontRecording?.stop()
                     stopExtraRecordings()
-                    statusText.text = "● BUFFERT 2 MIN · SPARAT 🔒"
+                    statusText.text = "● BUFFERT ${bufferMinutes()} MIN · SPARAT 🔒"
                 } else {
                     statusText.text = "🔒 SPARAR +10s · ${remaining}s"
                     incidentHandler.postDelayed(this, 1000L)
@@ -2563,6 +2991,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         locationClient.removeLocationUpdates(callback)
         if (::miniMap.isInitialized) miniMap.shutdown()
         thumbnailExecutor.shutdownNow()
+        billingManager.close()
         // Låt tjänsten leva tills pågående exporter är klara; exportens
         // callback stänger den sedan via refreshGuardService.
         if (pendingExports == 0) RecordingService.stop(this)
