@@ -102,10 +102,38 @@ object EvidenceLogic {
             endLatitude = last.latitude,
             endLongitude = last.longitude,
             maxSpeedKmh = speeds.maxOrNull(),
-            averageSpeedKmh = if (speeds.isEmpty()) null else speeds.average(),
+            averageSpeedKmh = timeWeightedAverageSpeed(points),
             maxGForce = gForces.maxOrNull(),
             distanceMeters = distance,
         )
+    }
+
+    /**
+     * Snitthastighet viktad efter tid mellan GPS-punkterna, inte ett
+     * rakt medel av sampel: GPS-uppdateringar kommer ojämnt (tätare vid
+     * rörelse, glesare/gap vid signalbortfall), så ett sampelmedel
+     * överviktar täta perioder. Intervall längre än 10 s (signalbortfall)
+     * räknas inte – hastigheten under gapet är okänd. En ensam punkt
+     * ger dess hastighet; saknas hastighet helt blir det null.
+     */
+    fun timeWeightedAverageSpeed(points: List<TelemetryPoint>): Double? {
+        var weightedSum = 0.0
+        var totalMs = 0L
+        for (i in 1 until points.size) {
+            val a = points[i - 1]
+            val b = points[i]
+            val dt = b.utcMs - a.utcMs
+            if (dt <= 0L || dt > 10_000L) continue
+            val speedA = a.speedKmh ?: continue
+            val speedB = b.speedKmh ?: continue
+            weightedSum += (speedA + speedB) / 2.0 * dt
+            totalMs += dt
+        }
+        if (totalMs > 0L) return weightedSum / totalMs
+        // Flera punkter men inget giltigt intervall (bara gap): snittet
+        // är okänt, inte sampelmedlet. En ensam punkt ger sin hastighet.
+        if (points.size > 1) return null
+        return points.firstOrNull()?.speedKmh
     }
 
     fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
@@ -138,24 +166,52 @@ object EvidenceLogic {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /** Mappnamn för ett bevipaket, t.ex. "2026-12-15_143005". */
+    /**
+     * Mappnamn för ett bevipaket, t.ex. "2026-12-15_143005-123".
+     * Millisekunderna gör namnet unikt även om två paket skapas inom
+     * samma sekund – annars hamnar de i samma mapp och MediaStore
+     * döper om filer till "rapport (1).html" osv.
+     */
     fun folderName(epochMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
-        val format = SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US)
+        val format = SimpleDateFormat("yyyy-MM-dd_HHmmss-SSS", Locale.US)
         format.timeZone = timeZone
         return format.format(Date(epochMs))
+    }
+
+    /**
+     * Tiden telemetrin ska matchas mot: segmentets egen sluttid ur
+     * segmentregistret (exportkopior ärver den, v10.32), INTE filmens
+     * MediaStore-datum. För en HUD-kopia är MediaStore-datumet när
+     * exporten blev klar, vilket kan ligga ett eller flera segment
+     * senare – då matchades fel CSV (grannsegmentets) in i rapporten.
+     * Saknas registertid används MediaStore-datumet som reserv.
+     */
+    fun telemetryMatchTimeMs(recordCreatedAtMs: Long, dateAddedMs: Long): Long =
+        if (recordCreatedAtMs > 0L) recordCreatedAtMs else dateAddedMs
+
+    /**
+     * Sant om filnamnet visar en HUD-exportkopia (EDITED utan NOHUD,
+     * samma regel som filmlistans märkning). Rapporten säger rakt ut
+     * om paketets film är ett original utan inbränd HUD.
+     */
+    fun hasBurnedHud(videoFileName: String): Boolean {
+        val name = videoFileName.uppercase(Locale.US)
+        return "EDITED" in name && "NOHUD" !in name
     }
 
     /**
      * Hittar telemetri-CSV:n som hör till en film: filnamnet är
      * SpeedCam_GPS_<millis>.csv där millis är segmentets sluttid, så den
      * CSV vars tid ligger närmast filmens sluttid väljs – men bara inom
-     * [maxDiffMs], annars hör den troligen till en annan inspelning och
-     * rapporten ska ärligt säga att telemetri saknas.
+     * [maxDiffMs]. Fönstret är medvetet trångt (20 s): buffertsegment är
+     * 30 s, så ett vidare fönster kan plocka grannsegmentets CSV om den
+     * egna saknas, och rapporten skulle redovisa fel körning. Hellre
+     * ärligt "telemetri saknas" än fel data i ett bevisklipp.
      */
     fun nearestCsvName(
         names: List<String>,
         videoEndMs: Long,
-        maxDiffMs: Long = 15 * 60_000L,
+        maxDiffMs: Long = 20_000L,
     ): String? {
         var best: String? = null
         var bestDiff = Long.MAX_VALUE
@@ -271,7 +327,7 @@ object EvidenceLogic {
             <tr><td>Maxhastighet</td><td>${number(stats.maxSpeedKmh, "km/h")}</td></tr>
             <tr><td>Snitthastighet</td><td>${number(stats.averageSpeedKmh, "km/h")}</td></tr>
             <tr><td>Högsta G-kraft</td><td>${number(stats.maxGForce, "g", 2)}</td></tr>
-            <tr><td>Sträcka (GPS)</td><td>${number(stats.distanceMeters, "m", 0)}</td></tr>
+            <tr><td>Sträcka (GPS, ungefärlig)</td><td>${number(stats.distanceMeters, "m", 0)}</td></tr>
             """.trimIndent()
         }
         val svg = routeSvg(points)
@@ -297,13 +353,14 @@ object EvidenceLogic {
             <p>Paketet skapades ${date(createdAtMs)}.</p>
             <table>
             <tr><td>Videofil</td><td>${escapeHtml(videoFileName)}</td></tr>
+            <tr><td>Inbränd HUD</td><td>${if (hasBurnedHud(videoFileName)) "Ja – hastighet, GPS, rutt, G-kraft och tidsstämpel är inbrända i filmen." else "Nej – det här är originalfilmen utan inbränd HUD. Välj EDITED-kopian i filmlistan om du vill ha HUD inbränt i bevisklippet."}</td></tr>
             <tr><td>Längd</td><td>${formatDuration(videoDurationMs)}</td></tr>
             <tr><td>Filistorlek</td><td>${formatBytes(videoSizeBytes)}</td></tr>
             <tr><td>SHA-256</td><td><code>${escapeHtml(sha256)}</code></td></tr>
             $telemetryRows
             </table>
             $routeSection
-            <p class="note">Kontrollsumman (SHA-256) är beräknad på videofilen i det här paketet när paketet skapades. Räknar man om den och får samma värde är filen oförändrad sedan dess; ett annat värde betyder att filen ändrats. Kontrollsumman garanterar inte i sig något juridiskt bevisvärde, och GPS-/hastighetsdata har den noggrannhet telefonens sensorer gav vid inspelningen.</p>
+            <p class="note">Kontrollsumman (SHA-256) är beräknad på videofilen i det här paketet när paketet skapades. Räknar man om den och får samma värde är filen oförändrad sedan dess; ett annat värde betyder att filen ändrats. Kontrollsumman garanterar inte i sig något juridiskt bevisvärde, och GPS-/hastighetsdata har den noggrannhet telefonens sensorer gav vid inspelningen. Hastighet och G-kraft samplas ungefär en gång per sekund, så korta toppar mellan samplen kan saknas, och sträckan ur GPS-punkterna är ungefärlig (GPS-brus vid stillastående kan lägga till meter).</p>
             </body>
             </html>
         """.trimIndent()
