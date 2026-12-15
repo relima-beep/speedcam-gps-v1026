@@ -308,6 +308,7 @@ object VideoLabelLogic {
         fileName: String,
         locked: Boolean,
         hudState: HudExportLogic.HudState = HudExportLogic.HudState.NONE,
+        translate: (String) -> String = { it },
     ): String? {
         if (fileName.isBlank()) return null
         val name = fileName.uppercase(Locale.US)
@@ -338,6 +339,6 @@ object VideoLabelLogic {
                 parts += "ORIGINAL · ⚠ HUD-EXPORT MISSLYCKADES"
             else -> parts += "ORIGINAL · UTAN HUD"
         }
-        return parts.joinToString(" · ")
+        return parts.map(translate).joinToString(" · ")
     }
 }
