@@ -54,9 +54,21 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
         prefs.edit().putString(KEY, array.toString()).apply()
     }
 
-    /** Registrerar en inspelad fil. Storleken läses från MediaStore om den inte anges. */
+    /**
+     * Registrerar en inspelad fil. Storleken läses från MediaStore om den
+     * inte anges. [createdAtMs] är segmentets egen tid: exportkopior ärver
+     * originalsegmentets tid (v10.32) så en fördröjd export inte får ett
+     * nytt 2-minuters buffertfönster. En redan registrerad fil behåller
+     * alltid sin ursprungliga tid.
+     */
     @Synchronized
-    fun register(uri: Uri, locked: Boolean = false, sizeBytes: Long? = null, bufferOwned: Boolean = false) {
+    fun register(
+        uri: Uri,
+        locked: Boolean = false,
+        sizeBytes: Long? = null,
+        bufferOwned: Boolean = false,
+        createdAtMs: Long? = null,
+    ) {
         if (uri == Uri.EMPTY) return
         val size = sizeBytes ?: querySize(uri)
         val existing = records()
@@ -64,7 +76,9 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
         val updated = existing.filterNot { it.uri == uri.toString() } + SegmentRecord(
             uri = uri.toString(),
             sizeBytes = if (size > 0L) size else previous?.sizeBytes ?: 0L,
-            createdAtMs = previous?.createdAtMs ?: System.currentTimeMillis(),
+            createdAtMs = previous?.createdAtMs?.takeIf { it > 0L }
+                ?: createdAtMs?.takeIf { it > 0L }
+                ?: System.currentTimeMillis(),
             locked = locked || (previous?.locked == true),
             bufferOwned = bufferOwned || (previous?.bufferOwned == true),
         )
