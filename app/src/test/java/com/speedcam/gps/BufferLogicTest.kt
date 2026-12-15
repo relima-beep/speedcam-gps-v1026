@@ -91,4 +91,110 @@ class BufferLogicTest {
         assertTrue(BufferLogic.expiredBufferUris(records, 1_000_000L, bufferMs = 0L).isEmpty())
         assertTrue(BufferLogic.bufferUrisToLock(records, 1_000_000L, bufferMs = -1L).isEmpty())
     }
+
+    // ---- Uppskjuten HUD-export (v10.32) ----
+
+    @Test fun unlockedBufferSegmentIsNotExportedImmediately() {
+        // Olåst buffertsegment: exporten skjuts upp, segmentet kan hinna
+        // raderas efter 2 min utan att någonsin ha omkodats.
+        assertTrue(BufferLogic.shouldDeferExport(bufferOwned = true, locked = false))
+    }
+
+    @Test fun lockedAndNonBufferSegmentsExportImmediately() {
+        // Låst buffertklipp (SPARA/ryck) får allt inbränt direkt, och
+        // manuell/autostart/parkering utan buffert påverkas inte alls.
+        assertFalse(BufferLogic.shouldDeferExport(bufferOwned = true, locked = true))
+        assertFalse(BufferLogic.shouldDeferExport(bufferOwned = false, locked = false))
+        assertFalse(BufferLogic.shouldDeferExport(bufferOwned = false, locked = true))
+    }
+
+    @Test fun lockedPendingSegmentIsExportedExactlyOnce() {
+        val pending = listOf(
+            BufferLogic.PendingBufferSegment("a", 900_000L),
+            BufferLogic.PendingBufferSegment("b", 930_000L),
+            BufferLogic.PendingBufferSegment("a", 900_000L), // dubblettpost
+        )
+        val released = BufferLogic.pendingToExportOnLock(pending, setOf("a"))
+        assertEquals(listOf("a"), released.map { it.uri })
+        // Olåsta väntande segment släpps inte av någon annans låsning.
+        assertTrue(BufferLogic.pendingToExportOnLock(pending, setOf("z")).isEmpty())
+        assertTrue(BufferLogic.pendingToExportOnLock(pending, emptySet()).isEmpty())
+    }
+
+    @Test fun allLensesShareTheSameDeferredExportRule() {
+        // Alla linser: huvud + ultravid + tele + front för samma segment
+        // väntar var för sig och släpps alla när fönstret låses.
+        val t = 950_000L
+        val pending = listOf("main", "ultrawide", "tele", "front")
+            .map { BufferLogic.PendingBufferSegment(it, t) }
+        val locked = BufferLogic.bufferUrisToLock(
+            pending.map { record(it.uri, it.createdAtMs) }, eventMs = t + 5_000L,
+        ).toSet()
+        assertEquals(
+            listOf("main", "ultrawide", "tele", "front"),
+            BufferLogic.pendingToExportOnLock(pending, locked).map { it.uri },
+        )
+    }
+
+    @Test fun expiredPendingSegmentIsDiscardedWithoutExport() {
+        val now = 1_000_000L
+        val pending = listOf(
+            BufferLogic.PendingBufferSegment("old", now - 121_000L),
+            BufferLogic.PendingBufferSegment("edge", now - 120_000L),
+            BufferLogic.PendingBufferSegment("fresh", now - 30_000L),
+        )
+        assertEquals(
+            listOf("old", "edge"),
+            BufferLogic.pendingExpired(pending, now).map { it.uri },
+        )
+        // Samma segment raderas som filer av buffertregeln – aldrig exporterade.
+        val records = pending.map { record(it.uri, it.createdAtMs) }
+        assertEquals(
+            listOf("old", "edge"),
+            BufferLogic.expiredBufferUris(records, now),
+        )
+    }
+
+    @Test fun sessionStopKeepsOnlyInWindowPendingSegments() {
+        val now = 1_000_000L
+        val pending = listOf(
+            BufferLogic.PendingBufferSegment("expired", now - 180_000L),
+            BufferLogic.PendingBufferSegment("in-window", now - 60_000L),
+            BufferLogic.PendingBufferSegment("just-now", now),
+            BufferLogic.PendingBufferSegment("unknown-time", 0L),
+        )
+        assertEquals(
+            listOf("in-window", "just-now", "unknown-time"),
+            BufferLogic.pendingToKeepOnSessionStop(pending, now).map { it.uri },
+        )
+    }
+
+    @Test fun exportCopyInheritsSegmentTimeAndBufferOwnership() {
+        // Exporten blev klar långt efter segmentet (och efter buffertstopp):
+        // kopian ärver ändå segmentets tid/ägande och raderas med originalet.
+        val segmentEnd = 800_000L
+        val copy = BufferLogic.exportCopyRecord(
+            copyUri = "copy", sizeBytes = 5_000L,
+            sourceCreatedAtMs = segmentEnd, locked = false, bufferOwned = true,
+        )
+        assertEquals(segmentEnd, copy.createdAtMs)
+        assertTrue(copy.bufferOwned)
+        assertFalse(copy.locked)
+        // 2 min efter segmentet är kopian utgången, trots sen export.
+        assertEquals(
+            listOf("copy"),
+            BufferLogic.expiredBufferUris(listOf(copy), segmentEnd + 121_000L),
+        )
+    }
+
+    @Test fun lockedExportCopyIsNeverExpired() {
+        val copy = BufferLogic.exportCopyRecord(
+            copyUri = "locked-copy", sizeBytes = -1L,
+            sourceCreatedAtMs = 100_000L, locked = true, bufferOwned = true,
+        )
+        assertEquals(0L, copy.sizeBytes)
+        assertTrue(
+            BufferLogic.expiredBufferUris(listOf(copy), 100_000L + 3_600_000L).isEmpty()
+        )
+    }
 }
