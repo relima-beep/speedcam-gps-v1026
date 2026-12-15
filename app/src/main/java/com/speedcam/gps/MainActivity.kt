@@ -173,6 +173,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val startedWallMs: Long,
         /** Fångat vid segmentstart: buffertsegment exporteras först vid lås (v10.32). */
         val bufferOwned: Boolean = false,
+        /** Session segmentet tillhör; sent avslutade filer känner igen sin session (v10.34). */
+        val sessionId: Int = 0,
     ) {
         val hudSamples = mutableListOf<SpeedCamHudSample>()
         val locationSamples = mutableListOf<String>()
@@ -201,6 +203,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val deferredBufferExports = mutableListOf<DeferredBufferExport>()
     /** Sant när användaren själv stoppade sessionen (behåll buffertfönstret låst). */
     private var sessionStoppedManually = false
+    // Sent avslutade front-/extralinsfiler (v10.34): vilken session som
+    // slutade, om användaren stoppade själv, och senaste låshändelse så
+    // filer som avslutades efter låset ändå får lås + HUD-export.
+    private var currentSessionId = 0
+    private var endedSessionId = -1
+    private var endedSessionManualStop = false
+    private var lastBufferLockEventMs = 0L
+    /** Original vars HUD-export pågår just nu (märks i filmlistan). */
+    private val exportingSourceUris = mutableSetOf<String>()
     private var sessionTrigger = RecordingTrigger.MANUAL
     private var currentSegmentState: SegmentState? = null
     // Pågående exporter håller foreground service vid liv i bakgrunden.
@@ -1607,6 +1618,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             else sessionSegmentMinutes * 60_000L
         sessionActive = true
         sessionStoppedManually = false
+        currentSessionId++
         segmentIndex = 0
         previousSegmentUri = null
         restartAfterFinalize = false
@@ -1627,7 +1639,8 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         val keepOriginal = videoPrefs().getBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, SettingsLogic.DEFAULT_KEEP_ORIGINAL)
         segmentIndex++
         currentSegmentLocked = false
-        val state = SegmentState(sessionTrigger, System.currentTimeMillis(), bufferOwned = sessionBuffer)
+        val state = SegmentState(sessionTrigger, System.currentTimeMillis(),
+            bufferOwned = sessionBuffer, sessionId = currentSessionId)
         currentSegmentState = state
         hudSamples = state.hudSamples
         locationSamples = state.locationSamples
@@ -1658,6 +1671,11 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     restartAfterFinalize = false
                     if (!restart) {
                         sessionActive = false
+                        // Sent avslutade front-/extralinsfiler från denna
+                        // session ska exporteras direkt (låsta vid manuellt
+                        // stopp), inte vänta som buffert (v10.34).
+                        endedSessionId = state.sessionId
+                        endedSessionManualStop = sessionStoppedManually
                         cancelIncidentCountdown()
                         cancelParkingStopTimer()
                         sensorManager.unregisterListener(this@MainActivity)
@@ -1826,7 +1844,17 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         outputTagOverride: String? = null,
     ): Boolean {
         val segmentCreatedAtMs = System.currentTimeMillis()
-        val lockedNow = locked || state.locked || segmentStore.isLocked(sourceUri)
+        // Sent avslutad front/extralins (v10.34): sessionen kan redan ha
+        // slutat, eller buffertfönstret låsts, innan filen avslutades.
+        // Den ska då få samma lås/export som huvudlinsen – inte vänta
+        // som olåst buffert och raderas utan HUD efter 2 minuter.
+        val sessionEndedForSegment = state.sessionId == endedSessionId ||
+            state.sessionId != currentSessionId
+        val lateLocked = HudExportLogic.lateSegmentInLockWindow(
+            state.bufferOwned, state.startedWallMs, lastBufferLockEventMs)
+        val lockedNow = locked || state.locked || segmentStore.isLocked(sourceUri) ||
+            lateLocked ||
+            (sessionEndedForSegment && endedSessionManualStop && state.bufferOwned)
         segmentStore.register(
             sourceUri, locked = lockedNow, bufferOwned = state.bufferOwned,
             createdAtMs = segmentCreatedAtMs,
@@ -1835,11 +1863,15 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         val protected = deferredBufferExports.map { it.sourceUri.toString() }.toSet() +
             sourceUri.toString()
         segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = protected)
-        val needsExport = ExportLogic.shouldExport(
-            burnHud, stabilization == RecordingStabilizer.Strength.OFF, state.trigger)
-        if (needsExport && !state.exportOnFinalize &&
-            BufferLogic.shouldDeferExport(state.bufferOwned, lockedNow)
-        ) {
+        val decision = HudExportLogic.decide(
+            burnHud = burnHud,
+            stabilizationOff = stabilization == RecordingStabilizer.Strength.OFF,
+            bufferOwned = state.bufferOwned,
+            locked = lockedNow,
+            exportOnFinalize = state.exportOnFinalize,
+            sessionEndedForSegment = sessionEndedForSegment,
+        )
+        if (decision == HudExportLogic.Decision.DEFER_BUFFER) {
             deferredBufferExports.removeAll { it.sourceUri == sourceUri }
             deferredBufferExports += DeferredBufferExport(
                 sourceUri, stabilization, burnHud, keepOriginal, state,
@@ -1923,6 +1955,17 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         cleanupExpiredBuffer()
     }
 
+    /** Original vars HUD-export misslyckades, beständigt märkta i filmlistan. */
+    private fun failedHudPrefs() = getSharedPreferences("hud_export", MODE_PRIVATE)
+
+    private fun markHudExportFailed(sourceUri: android.net.Uri, failed: Boolean) {
+        val prefs = failedHudPrefs()
+        val current = prefs.getStringSet("failed_sources", emptySet())?.toMutableSet()
+            ?: mutableSetOf()
+        if (failed) current += sourceUri.toString() else current -= sourceUri.toString()
+        prefs.edit().putStringSet("failed_sources", current).apply()
+    }
+
     private fun enqueueExport(
         sourceUri: android.net.Uri,
         stabilization: RecordingStabilizer.Strength,
@@ -1933,22 +1976,30 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         outputTagOverride: String? = null,
         bufferOwned: Boolean = false,
         segmentCreatedAtMs: Long = System.currentTimeMillis(),
+        attempt: Int = 0,
     ): Boolean {
         if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF, state.trigger)) {
             return false
         }
-        val useHevc = videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
+        // Omförsöket (attempt 1) kör enklast möjliga väg till inbränd HUD:
+        // ingen digital stabiliseringsanalys, H.264 i stället för H.265.
+        val useHevc = attempt == 0 &&
+            videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
         pendingExports++
+        exportingSourceUris += sourceUri.toString()
         refreshGuardService()
         stabilizer.enqueue(
             sourceUri, stabilization, state.hudSamples.toList(), null, useHevc,
             includeHud = burnHud,
             triggerLabel = state.trigger.label,
             startedWallMs = state.startedWallMs,
-            outputTag = outputTagOverride ?: state.trigger.fileTag,
+            outputTag = HudExportLogic.outputTag(
+                outputTagOverride ?: state.trigger.fileTag, burnHud),
         ) { uri, message ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
+            exportingSourceUris -= sourceUri.toString()
             if (uri != null && isReadableNonEmpty(uri)) {
+                markHudExportFailed(sourceUri, failed = false)
                 // Incident kan ha låst originalet medan exporten pågick:
                 // exportkopian ska då också vara låst. Kopian ärver
                 // segmentets ursprungliga tid och buffertägande (v10.32),
@@ -1975,10 +2026,32 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     uri.toString()
                 segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = protected)
             }
+            var displayMessage = message
+            if (uri == null || !isReadableNonEmpty(uri)) {
+                // Exporten misslyckades: en film utan HUD ska aldrig vara
+                // tyst (v10.34). Försök en gång till enklare, märk annars
+                // originalet beständigt i filmlistan.
+                if (HudExportLogic.shouldRetryExport(burnHud, attempt)) {
+                    displayMessage = "HUD-export misslyckades – försöker igen " +
+                        "utan stabilisering/H.265"
+                    enqueueExport(
+                        sourceUri, RecordingStabilizer.Strength.OFF, burnHud,
+                        keepOriginal, state, locked,
+                        outputTagOverride = outputTagOverride,
+                        bufferOwned = bufferOwned,
+                        segmentCreatedAtMs = segmentCreatedAtMs,
+                        attempt = attempt + 1,
+                    )
+                } else if (burnHud) {
+                    markHudExportFailed(sourceUri, failed = true)
+                    displayMessage = "⚠ HUD kunde inte brännas in – originalet " +
+                        "finns kvar utan HUD (märkt i filmlistan)"
+                }
+            }
             // En fördröjd export kan ha passerat buffertfönstret: städa
             // utgångna olåsta segment/kopior direkt efter callbacken.
             cleanupExpiredBuffer()
-            if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            if (!isDestroyed) Toast.makeText(this, displayMessage, Toast.LENGTH_LONG).show()
             refreshGuardService()
         }
         return true
@@ -2066,17 +2139,36 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         // Miniatyrbild bredvid varje film: original, exporter, segment,
         // låsta incidentsegment, frontvideo och automatiska inspelningar.
         val lockedUris = segmentStore.records().filter { it.locked }.map { it.uri }.toSet()
+        // HUD-status per original (v10.34): pågående export, väntande
+        // buffertsegment och misslyckad export märks ärligt i listan.
+        val deferredUris = deferredBufferExports.map { it.sourceUri.toString() }.toSet()
+        val failedUris = failedHudPrefs().getStringSet("failed_sources", emptySet())
+            ?: emptySet()
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         var dialog: AlertDialog? = null
+        list.addView(TextView(this).apply {
+            text = "✓ HUD INBRÄND = film med inbränd HUD · ORIGINAL = utan HUD " +
+                "(exportkopian skapas efter inspelningen)"
+            setTextColor(0xFFB8BDC7.toInt())
+            textSize = 12f
+            setPadding(dp(6), dp(4), dp(6), dp(8))
+        })
         videos.forEach { video ->
             val minutes = (video.durationMs / 60000L).toString().padStart(2, '0')
             val seconds = ((video.durationMs / 1000L) % 60L).toString().padStart(2, '0')
             val date = java.text.SimpleDateFormat("d MMM, HH:mm", Locale.getDefault())
                 .format(java.util.Date(video.dateAddedSeconds * 1000L))
-            val badge = VideoLabelLogic.badge(video.name, video.uri.toString() in lockedUris)
+            val hudState = when (video.uri.toString()) {
+                in exportingSourceUris -> HudExportLogic.HudState.EXPORTING
+                in deferredUris -> HudExportLogic.HudState.DEFERRED_BUFFER
+                in failedUris -> HudExportLogic.HudState.FAILED
+                else -> HudExportLogic.HudState.NONE
+            }
+            val badge = VideoLabelLogic.badge(
+                video.name, video.uri.toString() in lockedUris, hudState)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2288,6 +2380,9 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         }
         if (bufferSaveActive) return
         bufferSaveActive = true
+        // Sent avslutade front-/extralinsfiler från fönstret ska också
+        // låsas och HUD-exporteras när de avslutas (v10.34).
+        lastBufferLockEventMs = System.currentTimeMillis()
         val lockedCount = segmentStore.lockBufferWindow()
         // De låsta föregående segmenten får sin HUD-export nu (v10.32);
         // det pågående +10 s-segmentet exporteras när det avslutas låst.
@@ -2336,6 +2431,12 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             state.trigger = TriggerLogic.upgradedForIncident(state.trigger)
         }
         segmentStore.lock(previousSegmentUri)
+        // Alla linser + klara HUD-kopior från föregående/aktuellt segment,
+        // inte bara huvudlinsens original (v10.34).
+        lastBufferLockEventMs = System.currentTimeMillis()
+        currentSegmentState?.let { state ->
+            segmentStore.lockWindow(state.startedWallMs - sessionSegmentMs)
+        }
         releaseDeferredLockedExports()
         incidentStopAt = SystemClock.elapsedRealtime() + 10_000L
         Toast.makeText(this, "Kraftigt ryck – segment låst 🔒 Videon avslutas om 10 sekunder", Toast.LENGTH_LONG).show()
@@ -2387,6 +2488,10 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                         state.trigger = TriggerLogic.upgradedForIncident(state.trigger)
                     }
                     segmentStore.lock(previousSegmentUri)
+                    lastBufferLockEventMs = System.currentTimeMillis()
+                    currentSegmentState?.let { state ->
+                        segmentStore.lockWindow(state.startedWallMs - sessionSegmentMs)
+                    }
                     releaseDeferredLockedExports()
                     statusText.text = "● REC 🔒 Incident låst – inspelningen fortsätter"
                     Toast.makeText(this,
