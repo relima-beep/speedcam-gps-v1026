@@ -123,7 +123,7 @@ class EvidenceLogicTest {
     @Test
     fun folderName_isSortableTimestamp() {
         val utc = TimeZone.getTimeZone("UTC")
-        assertEquals("2023-11-14_221320", EvidenceLogic.folderName(1700000000000L, utc))
+        assertEquals("2023-11-14_221320-000", EvidenceLogic.folderName(1700000000000L, utc))
     }
 
     @Test
@@ -177,6 +177,54 @@ class EvidenceLogicTest {
         )
         val svg = EvidenceLogic.routeSvg(EvidenceLogic.parseCsv(csv))
         assertTrue(svg.contains("polyline"))
+    }
+
+    @Test
+    fun nearestCsvName_tightWindowRejectsNeighbourSegment() {
+        // Buffertsegment är 30 s: saknas den egna CSV:n ska grannens
+        // INTE plockas (v10.36) – hellre ärligt "saknas".
+        val names = listOf("SpeedCam_GPS_1700000030000.csv")
+        assertNull(EvidenceLogic.nearestCsvName(names, 1700000000000L))
+        assertEquals(
+            "SpeedCam_GPS_1700000030000.csv",
+            EvidenceLogic.nearestCsvName(names, 1700000025000L),
+        )
+    }
+
+    @Test
+    fun telemetryMatchTime_prefersSegmentRecordOverMediaStoreDate() {
+        // HUD-kopians MediaStore-datum = exportens sluttid; segmentets
+        // egen tid ur registret är den rätta matchningen (v10.36).
+        assertEquals(1000L, EvidenceLogic.telemetryMatchTimeMs(1000L, 999000L))
+        assertEquals(999000L, EvidenceLogic.telemetryMatchTimeMs(0L, 999000L))
+    }
+
+    @Test
+    fun hasBurnedHud_onlyEditedWithoutNohud() {
+        assertTrue(EvidenceLogic.hasBurnedHud("SpeedCam_EDITED_BUFFERT_MANUELL_HUD_1.mp4"))
+        assertTrue(EvidenceLogic.hasBurnedHud("SpeedCam_EDITED_MANUELL_1.mp4"))
+        assertFalse(EvidenceLogic.hasBurnedHud("SpeedCam_EDITED_MANUELL_NOHUD_1.mp4"))
+        assertFalse(EvidenceLogic.hasBurnedHud("SpeedCam_BUFFERT_MANUELL_1.mp4"))
+    }
+
+    @Test
+    fun averageSpeed_timeWeightedNotSampleMean() {
+        // Tät period i hög fart + långsam period: sampelmedel skulle
+        // övervikta den täta perioden.
+        val points = EvidenceLogic.parseCsv(
+            "0,1700000000000,59.0,18.0,100.0,5.0,1.0\n" +
+                "1000,1700000001000,59.0,18.0,100.0,5.0,1.0\n" +
+                "11000,1700000011000,59.0,18.0,0.0,5.0,1.0"
+        )
+        // Intervall 1: 100 km/h i 1 s. Intervall 2: snitt 50 i 10 s
+        // men >10 s? exakt 10 s räknas: (100*1 + 50*10)/11 = 54,5.
+        assertEquals(54.545, EvidenceLogic.stats(points)!!.averageSpeedKmh!!, 0.01)
+        // Gap över 10 s räknas inte alls.
+        val gapped = EvidenceLogic.parseCsv(
+            "0,1700000000000,59.0,18.0,60.0,5.0,1.0\n" +
+                "60000,1700000060000,59.0,18.0,0.0,5.0,1.0"
+        )
+        assertNull(EvidenceLogic.stats(gapped)!!.averageSpeedKmh)
     }
 
     @Test
