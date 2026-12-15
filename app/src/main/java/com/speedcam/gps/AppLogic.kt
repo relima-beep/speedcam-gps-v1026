@@ -189,13 +189,96 @@ object ThumbnailLogic {
     }
 }
 
+/**
+ * Beslutslogik för HUD-exporten (v10.34): varje avslutat segment ska
+ * antingen exporteras med inbränd HUD direkt, vänta som olåst
+ * buffertsegment (kastas oomkodat efter 2 min om inget händer), eller –
+ * bara när användaren själv stängt av både HUD och stabilisering – inte
+ * omkodas alls. Ingen väg får tyst ge en film utan HUD: sent avslutade
+ * front-/extralinsfiler (segmentbyte/sessionsslut hann före) ska fångas
+ * av samma lås-/stoppbeslut som huvudlinsen.
+ */
+object HudExportLogic {
+    enum class Decision { EXPORT_NOW, DEFER_BUFFER, NO_EXPORT }
+
+    /** HUD-status för en originalfilm i filmlistan. */
+    enum class HudState { NONE, EXPORTING, DEFERRED_BUFFER, FAILED }
+
+    fun decide(
+        burnHud: Boolean,
+        stabilizationOff: Boolean,
+        bufferOwned: Boolean,
+        locked: Boolean,
+        exportOnFinalize: Boolean,
+        sessionEndedForSegment: Boolean,
+    ): Decision = when {
+        !ExportLogic.shouldExport(burnHud, stabilizationOff) -> Decision.NO_EXPORT
+        // Olåst buffert väntar på lås – men aldrig om sessionen redan
+        // slutat för segmentet (sent avslutad front/extralins): då finns
+        // ingen kvar som släpper den, så exportera direkt i stället för
+        // att låta den gå ut och raderas utan HUD.
+        bufferOwned && !locked && !exportOnFinalize && !sessionEndedForSegment ->
+            Decision.DEFER_BUFFER
+        else -> Decision.EXPORT_NOW
+    }
+
+    /**
+     * Sant när ett segment som avslutades sent (front/extralins efter
+     * segmentbyte) hör till buffertfönstret som låstes vid en händelse:
+     * segmentet startade inom fönstret före händelsen. Utan detta missar
+     * sent avslutade filer låset, väntar förgäves och raderas efter
+     * 2 minuter trots att händelsen sparades.
+     */
+    fun lateSegmentInLockWindow(
+        bufferOwned: Boolean,
+        segmentStartedMs: Long,
+        lockEventMs: Long,
+        bufferMs: Long = BufferLogic.BUFFER_MS,
+        segmentMs: Long = BufferLogic.SEGMENT_MS,
+    ): Boolean {
+        if (!bufferOwned || segmentStartedMs <= 0L || lockEventMs <= 0L) return false
+        return segmentStartedMs <= lockEventMs &&
+            segmentStartedMs >= lockEventMs - bufferMs - segmentMs
+    }
+
+    /**
+     * Filnamnstagg för exportkopian som ärligt säger om HUD brändes in,
+     * så filmlistan aldrig påstår HUD för en ren stabiliseringsexport.
+     */
+    fun outputTag(baseTag: String, burnHud: Boolean): String =
+        baseTag + if (burnHud) "_HUD" else "_NOHUD"
+
+    /**
+     * Steg för stabiliseringsanalysen: högst ~450 bildrutor analyseras
+     * oavsett segmentlängd. Tidigare analyserades en bildruta var 33 ms
+     * sekventiellt per lins, så HUD-exporten kunde ligga långt efter
+     * inspelningen och filmer såg ut att sakna HUD fast exporten bara
+     * inte hunnit fram.
+     */
+    fun analysisStepUs(durationUs: Long): Long {
+        if (durationUs <= 0L) return 33_333L
+        return maxOf(33_333L, durationUs / 450L)
+    }
+
+    /** Sant när en misslyckad HUD-export ska försökas igen enklare. */
+    fun shouldRetryExport(burnHud: Boolean, attempt: Int): Boolean =
+        burnHud && attempt == 0
+}
+
 /** Märkning som visas på/bredvid miniatyren i filmlistan. */
 object VideoLabelLogic {
     /**
-     * Bygger en kort märkning utifrån filnamn och låsstatus, t.ex.
-     * "🔒 LÅST · PARKERING · HUD". Null när inget särskilt gäller.
+     * Bygger en kort märkning utifrån filnamn, låsstatus och HUD-status,
+     * t.ex. "🔒 LÅST · PARKERING · ✓ HUD INBRÄND". Originalfilmer märks
+     * alltid som utan HUD (exportkopian heter EDITED), så det aldrig är
+     * tyst vilken film som har inbränd HUD. Null bara för tomt filnamn.
      */
-    fun badge(fileName: String, locked: Boolean): String? {
+    fun badge(
+        fileName: String,
+        locked: Boolean,
+        hudState: HudExportLogic.HudState = HudExportLogic.HudState.NONE,
+    ): String? {
+        if (fileName.isBlank()) return null
         val name = fileName.uppercase(Locale.US)
         val parts = mutableListOf<String>()
         if (locked) parts += "🔒 LÅST"
@@ -211,7 +294,19 @@ object VideoLabelLogic {
             "TELE" in name -> parts += "🔭 TELE"
             "LINS" in name -> parts += "📷 EXTRA LINS"
         }
-        if ("EDITED" in name) parts += "HUD"
-        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        when {
+            "NOHUD" in name -> parts += "UTAN HUD"
+            // EDITED utan NOHUD: HUD-export (äldre filer saknar _HUD-taggen
+            // men exporterades med HUD som standard).
+            "EDITED" in name -> parts += "✓ HUD INBRÄND"
+            hudState == HudExportLogic.HudState.EXPORTING ->
+                parts += "ORIGINAL · ⏳ HUD EXPORTERAS"
+            hudState == HudExportLogic.HudState.DEFERRED_BUFFER ->
+                parts += "ORIGINAL · HUD VID LÅS/SPARA"
+            hudState == HudExportLogic.HudState.FAILED ->
+                parts += "ORIGINAL · ⚠ HUD-EXPORT MISSLYCKADES"
+            else -> parts += "ORIGINAL · UTAN HUD"
+        }
+        return parts.joinToString(" · ")
     }
 }
