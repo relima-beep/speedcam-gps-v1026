@@ -60,10 +60,14 @@ object RecordingStabilizer {
         if (strength == Strength.OFF) return null
         val r = MediaMetadataRetriever()
         val path = mutableListOf<Point>()
+        var stepUs = STEP
         try {
             r.setDataSource(activity, uri)
             val duration = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: return null)*1000
             if (duration < STEP) return null
+            // Högst ~450 bildrutor oavsett längd (v10.34): analysen får
+            // inte blockera HUD-exportkön i minuter per lins/segment.
+            stepUs = HudExportLogic.analysisStepUs(duration)
             var prev: IntArray? = null
             var current = Point(0f,0f)
             var t = 0L
@@ -72,7 +76,7 @@ object RecordingStabilizer {
                 if (bitmap == null) return null
                 val next = gray(bitmap)
                 prev?.let { val d = motion(it,next); current = Point(current.x+d.x,current.y+d.y) }
-                path.add(current); prev = next; t += STEP
+                path.add(current); prev = next; t += stepUs
             }
         } finally { r.release() }
         if (path.size < 2) return null
@@ -94,7 +98,7 @@ object RecordingStabilizer {
             Point((prev.x + 2f * c.x + next.x) / 4f, (prev.y + 2f * c.y + next.y) / 4f)
         }
         return MatrixTransformation { us ->
-            val pos = (us.toDouble()/STEP).coerceIn(0.0,smoothed.lastIndex.toDouble())
+            val pos = (us.toDouble()/stepUs).coerceIn(0.0,smoothed.lastIndex.toDouble())
             val i = pos.toInt(); val j = min(i+1,smoothed.lastIndex); val f=(pos-i).toFloat()
             val a=smoothed[i]; val b=smoothed[j]
             Matrix().apply { setScale(z,z); postTranslate(a.x+(b.x-a.x)*f,a.y+(b.y-a.y)*f) }
