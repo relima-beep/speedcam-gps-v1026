@@ -27,7 +27,7 @@ class RecordingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val text = intent?.getStringExtra(EXTRA_TEXT) ?: "SpeedCam är aktiv"
+        val text = intent?.getStringExtra(EXTRA_TEXT) ?: LanguageStore.tr(this, "SpeedCam är aktiv")
         createChannel()
         val notification = buildNotification(text)
         var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
