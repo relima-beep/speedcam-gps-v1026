@@ -158,4 +158,18 @@ class AppLogicTest {
         assertFalse(gate(true, ageMs = 999_999L, moved = Double.NaN))
         assertFalse(gate(true, ageMs = 999_999L, moved = Double.POSITIVE_INFINITY))
     }
+
+    @Test
+    fun peakTracker_keepsPeakBetweenSamples() {
+        val tracker = PeakTracker()
+        tracker.offer(0.2f)
+        tracker.offer(3.5f) // rycket mellan GPS-sampel
+        tracker.offer(0.4f)
+        assertEquals(3.5f, tracker.consumePeak(), 0.001f)
+        // Efter avläsning börjar toppen om från aktuellt värde.
+        assertEquals(0.4f, tracker.consumePeak(), 0.001f)
+        tracker.offer(Float.NaN)
+        tracker.offer(-1f)
+        assertEquals(0.4f, tracker.consumePeak(), 0.001f)
+    }
 }
