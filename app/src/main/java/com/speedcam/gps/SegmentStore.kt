@@ -116,6 +116,18 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
     }
 
     /**
+     * Låser allt registrerat från [fromMs] (föregående + aktuellt segment,
+     * alla linser och klara exportkopior) vid en incident (v10.34).
+     */
+    @Synchronized
+    fun lockWindow(fromMs: Long): Int {
+        val toLock = BufferLogic.urisToLockInWindow(records(), fromMs).toSet()
+        if (toLock.isEmpty()) return 0
+        save(records().map { if (it.uri in toLock) it.copy(locked = true) else it })
+        return toLock.size
+    }
+
+    /**
      * Raderar buffertens egna olåsta segment äldre än 2 minuter.
      * Låsta/manuellt sparade/oregisterade filer rörs aldrig.
      */
