@@ -72,7 +72,9 @@ object ExportLogic {
 }
 
 object CsvLogic {
-    const val HEADER = "elapsed_ms,utc_ms,latitude,longitude,speed_kmh,accuracy_m"
+    // g_force tillkom i v10.35 så bevisklipp kan redovisa G-kraftstopp
+    // även i efterhand. Äldre CSV utan kolumnen parsas med gForce = null.
+    const val HEADER = "elapsed_ms,utc_ms,latitude,longitude,speed_kmh,accuracy_m,g_force"
 
     /** Hastighet i m/s till km/h; null för saknad/ogiltig hastighet. */
     fun speedKmh(metersPerSecond: Float?): Double? {
@@ -91,11 +93,15 @@ object CsvLogic {
         longitude: Double,
         speedKmh: Double?,
         accuracyMeters: Float,
+        gForce: Float? = null,
     ): String {
         val speedField = speedKmh
             ?.takeIf { it.isFinite() && it >= 0.0 }
             ?.let { String.format(Locale.US, "%.2f", it) } ?: ""
-        return "$elapsedMs,$utcMs,$latitude,$longitude,$speedField,$accuracyMeters"
+        val gField = gForce
+            ?.takeIf { it.isFinite() && it >= 0f }
+            ?.let { String.format(Locale.US, "%.2f", it) } ?: ""
+        return "$elapsedMs,$utcMs,$latitude,$longitude,$speedField,$accuracyMeters,$gField"
     }
 }
 
