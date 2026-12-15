@@ -132,7 +132,7 @@ class BillingManager(
     fun queryPurchases(onResult: (Boolean, String?) -> Unit) {
         val client = billingClient
         if (client == null || !client.isReady) {
-            onResult(isPurchasedCached(), "Google Play är inte ansluten ännu")
+            onResult(isPurchasedCached(), LanguageStore.tr(appContext, "Google Play är inte ansluten ännu"))
             return
         }
         val params = QueryPurchasesParams.newBuilder()
@@ -151,7 +151,7 @@ class BillingManager(
                 }
             }
         }.onFailure {
-            onResult(isPurchasedCached(), "Kunde inte kontrollera köp hos Google Play")
+            onResult(isPurchasedCached(), LanguageStore.tr(appContext, "Kunde inte kontrollera köp hos Google Play"))
         }
     }
 
@@ -172,7 +172,7 @@ class BillingManager(
         val client = billingClient
         if (client == null || !client.isReady) {
             start()
-            onError("Google Play är inte ansluten ännu – försök igen om en stund")
+            onError(LanguageStore.tr(appContext, "Google Play är inte ansluten ännu – försök igen om en stund"))
             return
         }
         val details = productDetails
@@ -186,7 +186,7 @@ class BillingManager(
                     "Pro-produkten hittades inte hos Google Play ännu. " +
                         "Den måste skapas i Play Console först (se docs/PRO.md)."
                 } else {
-                    "Hämtar Pro-priset från Google Play – försök igen om en stund"
+                    LanguageStore.tr(appContext, "Hämtar Pro-priset från Google Play – försök igen om en stund")
                 }
             )
             return
@@ -205,7 +205,7 @@ class BillingManager(
         if (result == null ||
             result.responseCode != BillingClient.BillingResponseCode.OK
         ) {
-            onError("Köpflödet kunde inte starta hos Google Play")
+            onError(LanguageStore.tr(appContext, "Köpflödet kunde inte starta hos Google Play"))
         }
     }
 
