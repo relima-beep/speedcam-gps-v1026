@@ -90,6 +90,23 @@ object ProLogic {
     fun effectiveBufferMs(prefMinutes: Int, isPro: Boolean): Long =
         effectiveBufferMinutes(prefMinutes, isPro) * 60_000L
 
+    /**
+     * Buffertfönstret som gäller just nu: under en pågående session det
+     * fönster sessionen startade med, så att Pro som slås av/på mitt i
+     * inspelningen (testupplåsning, köp, återbetalning) aldrig plötsligt
+     * raderar segment som spelades in under 5-minuterslöftet eller
+     * förlänger gratisbufferten i efterhand. Utanför session gäller
+     * aktuellt effektivt fönster.
+     */
+    fun sessionBufferMs(
+        sessionActive: Boolean,
+        capturedSessionMs: Long,
+        prefMinutes: Int,
+        isPro: Boolean,
+    ): Long =
+        if (sessionActive && capturedSessionMs > 0L) capturedSessionMs
+        else effectiveBufferMs(prefMinutes, isPro)
+
     // ---- Bevisklipp ----
 
     fun evidenceLocked(isPro: Boolean): Boolean = !isPro
