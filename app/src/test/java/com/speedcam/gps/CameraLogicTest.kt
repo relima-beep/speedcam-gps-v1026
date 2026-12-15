@@ -140,6 +140,14 @@ class CameraLogicTest {
         assertEquals(2, QualityLogic.targetLevel(RecordingQualityLevel.MAX, legacyHd = true))
     }
 
+    @Test fun orderedLevels_neverAboveTarget() {
+        // Fallback får aldrig gå över målkvaliteten (Pro-låset på Max).
+        assertEquals(listOf(2, 1), QualityLogic.orderedLevels(RecordingQualityLevel.MAX, false))
+        assertEquals(listOf(1, 0, -1), QualityLogic.orderedLevels(RecordingQualityLevel.HIGH, false))
+        assertEquals(listOf(1, 0, -1), QualityLogic.orderedLevels(RecordingQualityLevel.STANDARD, false))
+        assertEquals(listOf(0, -1), QualityLogic.orderedLevels(RecordingQualityLevel.STANDARD, true))
+    }
+
     @Test fun lensModeAndQualityFromPrefFallBack() {
         assertEquals(LensMode.ALL, LensMode.fromPref(1))
         assertEquals(LensMode.SELECTED, LensMode.fromPref(42))
