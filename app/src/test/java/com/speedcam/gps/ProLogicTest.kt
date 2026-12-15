@@ -156,4 +156,40 @@ class ProLogicTest {
             ),
         )
     }
+
+    @Test
+    fun sessionBufferMs_capturedWindowSurvivesProToggleMidSession() {
+        // Sessionen startade med Pro/5 min: testupplåsning av mitt i
+        // inspelningen får inte radera 2–5 min gamla segment (v10.36).
+        assertEquals(
+            300_000L,
+            ProLogic.sessionBufferMs(
+                sessionActive = true, capturedSessionMs = 300_000L,
+                prefMinutes = 5, isPro = false,
+            ),
+        )
+        // Och tvärtom: gratissession förlängs inte i efterhand.
+        assertEquals(
+            120_000L,
+            ProLogic.sessionBufferMs(
+                sessionActive = true, capturedSessionMs = 120_000L,
+                prefMinutes = 5, isPro = true,
+            ),
+        )
+        // Utanför session gäller aktuellt effektivt fönster.
+        assertEquals(
+            120_000L,
+            ProLogic.sessionBufferMs(
+                sessionActive = false, capturedSessionMs = 300_000L,
+                prefMinutes = 5, isPro = false,
+            ),
+        )
+        assertEquals(
+            300_000L,
+            ProLogic.sessionBufferMs(
+                sessionActive = false, capturedSessionMs = 0L,
+                prefMinutes = 5, isPro = true,
+            ),
+        )
+    }
 }
