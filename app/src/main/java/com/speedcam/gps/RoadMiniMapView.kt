@@ -40,10 +40,10 @@ class RoadMiniMapView(context: Context) : View(context) {
     private var lastAttemptAt = 0L
     @Volatile private var requestGeneration = 0
     private var bearingDegrees = 0f
-    @Volatile private var mapStatus = "Hämtar vägar…"
+    @Volatile private var mapStatus = LanguageStore.tr(context, "Hämtar vägar…")
 
     init {
-        contentDescription = "GPS-markör och vägar"
+        contentDescription = LanguageStore.tr(context, "GPS-markör och vägar")
         setWillNotDraw(false)
     }
 
@@ -132,7 +132,7 @@ class RoadMiniMapView(context: Context) : View(context) {
                     fetchedFor = point
                     mapStatus = "© OpenStreetMap"
                 } else if (roads.isEmpty()) {
-                    mapStatus = if (result == null) "Vägar kunde inte hämtas" else "Inga vägar hittades"
+                    mapStatus = if (result == null) LanguageStore.tr(context, "Vägar kunde inte hämtas") else LanguageStore.tr(context, "Inga vägar hittades")
                 }
                 // On failure with existing roads, keep showing the last good map.
                 invalidate()
