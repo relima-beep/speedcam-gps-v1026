@@ -105,6 +105,31 @@ object CsvLogic {
     }
 }
 
+/**
+ * Håller högsta G-värdet sedan senaste avläsning. Telemetrin samplas
+ * bara vid GPS-uppdateringar (~1 gång/s), så ett ryck mellan samplen
+ * missades helt i CSV/bevisklipp om bara ögonblicksvärdet skrevs.
+ * Sensorn matar [offer] löpande; [consumePeak] returnerar toppen och
+ * börjar om från aktuellt värde.
+ */
+class PeakTracker {
+    private var current = 0f
+    private var peak = 0f
+
+    fun offer(value: Float) {
+        if (!value.isFinite() || value < 0f) return
+        current = value
+        if (value > peak) peak = value
+    }
+
+    /** Toppen sedan förra avläsningen; nollställer till aktuellt värde. */
+    fun consumePeak(): Float {
+        val result = maxOf(peak, current)
+        peak = current
+        return result
+    }
+}
+
 /** Nycklar och standardvärden för inställningarna, samlade på ett ställe. */
 object SettingsLogic {
     const val PREFS_NAME = "video_settings"
