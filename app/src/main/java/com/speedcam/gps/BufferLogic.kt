@@ -77,6 +77,18 @@ object BufferLogic {
             .map { it.uri }
     }
 
+    /**
+     * Poster som ska låsas vid en incident utanför buffertläget: allt som
+     * registrerats från [fromMs] (föregående + aktuellt segment) – alla
+     * linser och redan klara HUD-exportkopior, inte bara huvudlinsens
+     * original. Annars kan loop-rensningen ta HUD-kopian av en låst
+     * incident medan originalet ligger kvar låst.
+     */
+    fun urisToLockInWindow(records: List<SegmentRecord>, fromMs: Long): List<String> {
+        if (fromMs <= 0L) return emptyList()
+        return records.filter { !it.locked && it.createdAtMs >= fromMs }.map { it.uri }
+    }
+
     // ---- Uppskjuten HUD-export (v10.32) ----
     // Olåsta buffertsegment omkodas INTE direkt: de ska ändå raderas efter
     // 2 minuter om inget händer. Original + HUD-sampel väntar i en lista
