@@ -58,7 +58,6 @@ import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Recorder
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
-import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.Recording
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
@@ -190,6 +189,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     ) {
         val hudSamples = mutableListOf<SpeedCamHudSample>()
         val locationSamples = mutableListOf<String>()
+        /** Telemetri-CSV sparas en gång per segment, först vid lås/behåll (v10.36). */
+        var telemetrySaved = false
         var locked = false
         /** Sessionen stoppades medan segmentet pågick: exportera vid avslut. */
         var exportOnFinalize = false
@@ -213,6 +214,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val pending get() = BufferLogic.PendingBufferSegment(sourceUri.toString(), segmentCreatedAtMs)
     }
     private val deferredBufferExports = mutableListOf<DeferredBufferExport>()
+
+    /**
+     * Telemetri för olåsta buffertsegment utan exportpost (HUD +
+     * stabilisering av): sparas först om segmentet låses/behålls,
+     * kastas annars med segmentet (v10.36).
+     */
+    private class PendingTelemetry(
+        val sourceUri: android.net.Uri,
+        val state: SegmentState,
+        val segmentCreatedAtMs: Long,
+    )
+    private val pendingTelemetry = mutableListOf<PendingTelemetry>()
     /** Sant när användaren själv stoppade sessionen (behåll buffertfönstret låst). */
     private var sessionStoppedManually = false
     // Sent avslutade front-/extralinsfiler (v10.34): vilken session som
@@ -250,6 +263,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val incidentDetector = IncidentDetector()
     private var sessionAutoStarted = false
     private var sessionBuffer = false
+    /** Buffertfönstret sessionen startade med (v10.36, se ProLogic.sessionBufferMs). */
+    private var sessionBufferMs = 0L
     private var bufferSaveActive = false
     private lateinit var saveButton: Button
     private var sessionParkingEvent = false
@@ -306,10 +321,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             if (::miniMap.isInitialized) miniMap.update(loc.latitude, loc.longitude, if (loc.hasBearing()) loc.bearing else null)
             if (recording != null) {
                  val elapsed = SystemClock.elapsedRealtime() - startElapsed
-                val g = if (::gForceView.isInitialized) gForceView.currentMagnitudeG else 0f
+                // G-topp sedan förra GPS-sampel (v10.36): ögonblicksvärdet
+                // missade ryck mellan samplen. Saknas sensor blir det
+                // null/tomt fält, aldrig falsk 0.
+                val g = if (::gForceView.isInitialized && gForceView.hasSensor) {
+                    gForceView.consumePeakG()
+                } else null
                 // G-kraft i CSV:n (v10.35) så bevisklipp kan redovisa toppen.
                 locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.longitude, kmh, loc.accuracy, g))
-                hudSamples.add(SpeedCamHudSample(elapsed, loc.latitude, loc.longitude, kmh ?: Double.NaN, g))
+                hudSamples.add(SpeedCamHudSample(elapsed, loc.latitude, loc.longitude, kmh ?: Double.NaN, g ?: 0f))
             }
         }
     }
@@ -775,7 +795,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 // Buffert 5 min kräver Pro; låst val sparas inte (v10.35).
                 val chosenBufferMinutes =
                     bufferMinuteChoices[bufferSpinner.selectedItemPosition]
-                val bufferLocked = ProLogic.bufferChoiceLocked(chosenBufferMinutes, pro)
+                // Läs om Pro vid sparning: ett köp kan ha blivit klart
+                // medan dialogen var öppen (v10.36).
+                val bufferLocked = ProLogic.bufferChoiceLocked(chosenBufferMinutes, isPro())
                 val editor = prefs.edit()
                     .putInt(SettingsLogic.KEY_SEGMENT_MINUTES, segmentChoices[segmentSpinner.selectedItemPosition])
                     .putInt(SettingsLogic.KEY_LOOP_LIMIT_GB, loopChoices[loopSpinner.selectedItemPosition])
@@ -1258,8 +1280,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 val chosenLens = LensMode.fromPref(lensSpinner.selectedItemPosition)
                 val chosenQuality =
                     RecordingQualityLevel.fromPref(qualitySpinner.selectedItemPosition)
-                val lensLocked = ProLogic.lensModeLocked(chosenLens, pro)
-                val qualityLocked = ProLogic.qualityLocked(chosenQuality, pro)
+                // Läs om Pro vid sparning (köp kan ha blivit klart
+                // medan dialogen var öppen, v10.36).
+                val proNow = isPro()
+                val lensLocked = ProLogic.lensModeLocked(chosenLens, proNow)
+                val qualityLocked = ProLogic.qualityLocked(chosenQuality, proNow)
                 val editor = prefs.edit()
                     .putInt("stabilization_mode", stabilizationSpinner.selectedItemPosition)
                     .putInt("focus_mode", focusSpinner.selectedItemPosition)
@@ -1306,14 +1331,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             RecordingQualityLevel.fromPref(videoPrefs().getInt("quality_level", 1)),
             isPro(),
         )
-        val (selectedQuality, fallbackFloor) = when (QualityLogic.targetLevel(qualityLevel, legacyHd)) {
-            0 -> Quality.HD to Quality.SD
-            2 -> Quality.UHD to Quality.FHD
-            else -> Quality.FHD to Quality.SD
+        // Ordnad lista nedåt, aldrig över målkvaliteten: den gamla
+        // fallbacken kunde gå ÖVER 1080p (till 4K) om FHD saknades för
+        // linsen, vilket kringgick Pro-låset på Max (v10.36).
+        val orderedQualities = QualityLogic.orderedLevels(qualityLevel, legacyHd).map { level ->
+            when (level) {
+                2 -> Quality.UHD
+                1 -> Quality.FHD
+                0 -> Quality.HD
+                else -> Quality.SD
+            }
         }
         val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(
-                selectedQuality, FallbackStrategy.lowerQualityOrHigherThan(fallbackFloor)))
+            .setQualitySelector(QualitySelector.fromOrderedList(orderedQualities))
             .build()
         val videoBuilder = VideoCapture.Builder(recorder)
         val previewInterop = Camera2Interop.Extender(previewBuilder)
@@ -1477,12 +1507,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun bufferMinutesPref(): Int =
         ProLogic.normalizedBufferMinutes(videoPrefs().getInt("buffer_minutes", 2))
 
-    /** Effektiv buffertlängd: 5 min utan Pro används som 2 min. */
-    private fun bufferMinutes(): Int =
-        ProLogic.effectiveBufferMinutes(bufferMinutesPref(), isPro())
+    /**
+     * Effektivt buffertfönster: 5 min utan Pro används som 2 min.
+     * Under pågående session gäller fönstret sessionen startade med,
+     * så Pro av/på mitt i inspelningen aldrig raderar i efterhand.
+     */
+    private fun bufferMs(): Long = ProLogic.sessionBufferMs(
+        sessionActive, sessionBufferMs, bufferMinutesPref(), isPro())
 
-    private fun bufferMs(): Long =
-        ProLogic.effectiveBufferMs(bufferMinutesPref(), isPro())
+    private fun bufferMinutes(): Int = (bufferMs() / 60_000L).toInt()
 
     /**
      * Pro-skärmen: vad Pro ger, köp/återställ via Google Play och
@@ -1843,6 +1876,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             videoPrefs().getInt(SettingsLogic.KEY_LOOP_LIMIT_GB, SettingsLogic.DEFAULT_LOOP_LIMIT_GB))
         sessionSegmentMs = if (sessionBuffer) BufferLogic.SEGMENT_MS
             else sessionSegmentMinutes * 60_000L
+        // Fånga buffertfönstret för hela sessionen (v10.36).
+        sessionBufferMs = ProLogic.effectiveBufferMs(bufferMinutesPref(), isPro())
         sessionActive = true
         sessionStoppedManually = false
         currentSessionId++
@@ -1930,7 +1965,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     }
                     startLocation()
                     if (!event.hasError()) {
-                        saveTelemetry(state.locationSamples)
+                        // Telemetri-CSV sparas i handleFinalizedSegment,
+                        // för buffert först vid lås/behåll (v10.36).
                         val sourceUri = event.outputResults.outputUri
                         val locked = state.locked || currentSegmentLocked
                         if (!locked) previousSegmentUri = sourceUri
@@ -2077,8 +2113,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // som olåst buffert och raderas utan HUD efter 2 minuter.
         val sessionEndedForSegment = state.sessionId == endedSessionId ||
             state.sessionId != currentSessionId
+        // Sessionens buffertfönster (5 min med Pro) – standardvärdet
+        // 2 min gjorde att sent avslutade linser i Pro-bufferten
+        // missade låset och raderades trots SPARA (v10.36).
         val lateLocked = HudExportLogic.lateSegmentInLockWindow(
-            state.bufferOwned, state.startedWallMs, lastBufferLockEventMs)
+            state.bufferOwned, state.startedWallMs, lastBufferLockEventMs,
+            bufferMs = if (sessionBufferMs > 0L) sessionBufferMs else bufferMs())
         val lockedNow = locked || state.locked || segmentStore.isLocked(sourceUri) ||
             lateLocked ||
             (sessionEndedForSegment && endedSessionManualStop && state.bufferOwned)
@@ -2098,6 +2138,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             exportOnFinalize = state.exportOnFinalize,
             sessionEndedForSegment = sessionEndedForSegment,
         )
+        // Telemetri följer filmen (v10.36): olåsta buffertsegment får
+        // ingen CSV på disk förrän de låses/behålls – tidigare sparades
+        // GPS-CSV för varje 30 s-segment och raderades aldrig, så
+        // GPS-historik blev kvar trots att buffertfilmen raderades.
+        when {
+            decision == HudExportLogic.Decision.DEFER_BUFFER -> Unit // sparas vid lås
+            state.bufferOwned && !lockedNow &&
+                decision == HudExportLogic.Decision.NO_EXPORT -> {
+                pendingTelemetry.removeAll { it.sourceUri == sourceUri }
+                pendingTelemetry += PendingTelemetry(sourceUri, state, segmentCreatedAtMs)
+            }
+            else -> saveTelemetryOnce(state, segmentCreatedAtMs)
+        }
         if (decision == HudExportLogic.Decision.DEFER_BUFFER) {
             deferredBufferExports.removeAll { it.sourceUri == sourceUri }
             deferredBufferExports += DeferredBufferExport(
@@ -2130,13 +2183,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (expiredPending.isNotEmpty()) {
             deferredBufferExports.removeAll { it.sourceUri.toString() in expiredPending }
         }
+        // Utgången väntande telemetri kastas med segmentet (v10.36).
+        val cutoff = System.currentTimeMillis() - bufferMs()
+        pendingTelemetry.removeAll { it.segmentCreatedAtMs in 1..cutoff }
         segmentStore.deleteExpiredBuffer(bufferMs = bufferMs())
     }
 
     /** Släpper väntande buffertsegment som nu är låsta till HUD-export. */
     private fun releaseDeferredLockedExports() {
-        if (deferredBufferExports.isEmpty()) return
         val lockedUris = segmentStore.records().filter { it.locked }.map { it.uri }.toSet()
+        // Låst telemetri utan exportpost sparas nu (v10.36).
+        val lockedTelemetry = pendingTelemetry.filter {
+            it.sourceUri.toString() in lockedUris
+        }
+        pendingTelemetry.removeAll(lockedTelemetry)
+        lockedTelemetry.forEach { saveTelemetryOnce(it.state, it.segmentCreatedAtMs) }
+        if (deferredBufferExports.isEmpty()) return
         val released = BufferLogic.pendingToExportOnLock(
             deferredBufferExports.map { it.pending }, lockedUris,
         ).map { it.uri }.toSet()
@@ -2144,6 +2206,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val toExport = deferredBufferExports.filter { it.sourceUri.toString() in released }
         deferredBufferExports.removeAll(toExport)
         toExport.forEach { deferred ->
+            saveTelemetryOnce(deferred.state, deferred.segmentCreatedAtMs)
             enqueueExport(
                 deferred.sourceUri, deferred.stabilization, deferred.burnHud,
                 deferred.keepOriginal, deferred.state, locked = true,
@@ -2163,15 +2226,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      * segment kastas oomkodade.
      */
     private fun onBufferSessionEnded(state: SegmentState) {
-        if (!state.bufferOwned && deferredBufferExports.isEmpty()) return
+        if (!state.bufferOwned && deferredBufferExports.isEmpty() &&
+            pendingTelemetry.isEmpty()) return
+        // Sessionens eget fönster, även om Pro hunnit ändras (v10.36).
+        val windowMs = if (sessionBufferMs > 0L) sessionBufferMs else bufferMs()
         val keep = BufferLogic.pendingToKeepOnSessionStop(
             deferredBufferExports.map { it.pending }, System.currentTimeMillis(),
-            bufferMs(),
+            windowMs,
         ).map { it.uri }.toSet()
         val toExport = deferredBufferExports.filter { it.sourceUri.toString() in keep }
         deferredBufferExports.clear()
+        // Telemetri för behållna segment sparas, utgången kastas (v10.36).
+        val keepTelemetry = pendingTelemetry.filter {
+            it.segmentCreatedAtMs > System.currentTimeMillis() - windowMs
+        }
+        pendingTelemetry.clear()
+        keepTelemetry.forEach { saveTelemetryOnce(it.state, it.segmentCreatedAtMs) }
         toExport.forEach { deferred ->
             if (sessionStoppedManually) segmentStore.lock(deferred.sourceUri)
+            saveTelemetryOnce(deferred.state, deferred.segmentCreatedAtMs)
             enqueueExport(
                 deferred.sourceUri, deferred.stabilization, deferred.burnHud,
                 deferred.keepOriginal, deferred.state,
@@ -2585,66 +2658,100 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val createdAtMs = System.currentTimeMillis()
         val relativePath =
             "Download/SpeedCamGPS/Bevis/${EvidenceLogic.folderName(createdAtMs)}"
+        // Alla skapade filer spåras: misslyckas något mitt i tas det
+        // halvfärdiga paketet bort i stället för att lämna en ensam
+        // filmkopia utan rapport/kontrollsumma (v10.36).
+        val inserted = mutableListOf<android.net.Uri>()
 
         fun insertDownload(name: String, mimeType: String): android.net.Uri {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, mimeType)
                 put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                // Osynlig för andra appar tills filen är färdigskriven.
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            return contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("kunde inte skapa $name")
+            inserted += uri
+            return uri
         }
 
-        // Kopiera filmen och räkna kontrollsumman på samma ström.
-        val videoCopyUri = insertDownload(video.name, "video/mp4")
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        var copiedBytes = 0L
-        val input = contentResolver.openInputStream(video.uri)
-            ?: throw IllegalStateException("kunde inte läsa filmen")
-        input.use { source ->
-            val output = contentResolver.openOutputStream(videoCopyUri)
-                ?: throw IllegalStateException("kunde inte skriva filmkopian")
-            output.use { sink ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val read = source.read(buffer)
-                    if (read <= 0) break
-                    digest.update(buffer, 0, read)
-                    sink.write(buffer, 0, read)
-                    copiedBytes += read
+        fun finishDownload(uri: android.net.Uri) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, values, null, null)
+        }
+
+        try {
+            // Kopiera filmen och räkna kontrollsumman på samma ström.
+            val videoCopyUri = insertDownload(video.name, "video/mp4")
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            var copiedBytes = 0L
+            val input = contentResolver.openInputStream(video.uri)
+                ?: throw IllegalStateException("kunde inte läsa filmen")
+            input.use { source ->
+                val output = contentResolver.openOutputStream(videoCopyUri)
+                    ?: throw IllegalStateException("kunde inte skriva filmkopian")
+                output.use { sink ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = source.read(buffer)
+                        if (read <= 0) break
+                        digest.update(buffer, 0, read)
+                        sink.write(buffer, 0, read)
+                        copiedBytes += read
+                    }
                 }
             }
-        }
-        val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
-
-        // Telemetri: CSV:n vars sluttid ligger närmast filmens sluttid.
-        val csv = findTelemetryCsv(video.dateAddedSeconds * 1000L)
-        val points = csv?.second?.let { EvidenceLogic.parseCsv(it) } ?: emptyList()
-        val stats = EvidenceLogic.stats(points)
-        val report = EvidenceLogic.reportHtml(
-            videoFileName = video.name,
-            videoSizeBytes = copiedBytes,
-            videoDurationMs = video.durationMs,
-            sha256 = sha256,
-            createdAtMs = createdAtMs,
-            stats = stats,
-            points = points,
-        )
-        val reportUri = insertDownload("rapport.html", "text/html")
-        contentResolver.openOutputStream(reportUri)?.bufferedWriter()?.use {
-            it.write(report)
-        } ?: throw IllegalStateException("kunde inte skriva rapporten")
-
-        val uris = mutableListOf(videoCopyUri, reportUri)
-        if (csv != null) {
-            val csvUri = insertDownload("telemetri.csv", "text/csv")
-            contentResolver.openOutputStream(csvUri)?.bufferedWriter()?.use {
-                it.write(csv.second)
+            if (copiedBytes <= 0L) {
+                throw IllegalStateException("filmen var tom eller kunde inte läsas")
             }
-            uris += csvUri
+            finishDownload(videoCopyUri)
+            val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+
+            // Telemetri matchas mot segmentets egen sluttid ur registret,
+            // inte MediaStore-datumet (exportens sluttid för HUD-kopior
+            // kunde matcha grannsegmentets CSV, v10.36).
+            val recordCreatedAtMs = segmentStore.records()
+                .firstOrNull { it.uri == video.uri.toString() }?.createdAtMs ?: 0L
+            val matchTimeMs = EvidenceLogic.telemetryMatchTimeMs(
+                recordCreatedAtMs, video.dateAddedSeconds * 1000L)
+            val csv = findTelemetryCsv(matchTimeMs)
+            val points = csv?.second?.let { EvidenceLogic.parseCsv(it) } ?: emptyList()
+            val stats = EvidenceLogic.stats(points)
+            val report = EvidenceLogic.reportHtml(
+                videoFileName = video.name,
+                videoSizeBytes = copiedBytes,
+                videoDurationMs = video.durationMs,
+                sha256 = sha256,
+                createdAtMs = createdAtMs,
+                stats = stats,
+                points = points,
+            )
+            val reportUri = insertDownload("rapport.html", "text/html")
+            contentResolver.openOutputStream(reportUri)?.bufferedWriter()?.use {
+                it.write(report)
+            } ?: throw IllegalStateException("kunde inte skriva rapporten")
+            finishDownload(reportUri)
+
+            val uris = mutableListOf(videoCopyUri, reportUri)
+            if (csv != null) {
+                val csvUri = insertDownload("telemetri.csv", "text/csv")
+                contentResolver.openOutputStream(csvUri)?.bufferedWriter()?.use {
+                    it.write(csv.second)
+                } ?: throw IllegalStateException("kunde inte skriva telemetrin")
+                finishDownload(csvUri)
+                uris += csvUri
+            }
+            return uris
+        } catch (e: Exception) {
+            inserted.forEach { uri ->
+                runCatching { contentResolver.delete(uri, null, null) }
+            }
+            throw e
         }
-        return uris
     }
 
     /**
@@ -2695,6 +2802,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "*/*"
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            // ClipData krävs för att läsbehörigheten ska gälla alla
+            // filer i paketet, inte bara den första (v10.36).
+            clipData = android.content.ClipData(
+                "Bevisklipp",
+                arrayOf("*/*"),
+                android.content.ClipData.Item(uris.first()),
+            ).apply {
+                uris.drop(1).forEach { addItem(android.content.ClipData.Item(it)) }
+            }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(send, "Dela bevisklipp till…"))
@@ -2963,10 +3079,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    private fun saveTelemetry(samples: List<String>) {
-        // GPS sidecar CSV; not burned into video in this MVP.
+    /** Sparar segmentets telemetri en enda gång, med segmentets sluttid. */
+    private fun saveTelemetryOnce(state: SegmentState, segmentEndMs: Long) {
+        if (state.telemetrySaved) return
+        state.telemetrySaved = true
+        saveTelemetry(state.locationSamples, segmentEndMs)
+    }
+
+    private fun saveTelemetry(samples: List<String>, segmentEndMs: Long) {
+        // GPS sidecar CSV. Filnamnets tid är segmentets sluttid så
+        // bevisklipp matchar rätt CSV (v10.36).
         try {
-            val values = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, "SpeedCam_GPS_${System.currentTimeMillis()}.csv"); put(MediaStore.Downloads.MIME_TYPE, "text/csv"); put(MediaStore.Downloads.RELATIVE_PATH, "Download/SpeedCamGPS") }
+            val values = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, "SpeedCam_GPS_$segmentEndMs.csv"); put(MediaStore.Downloads.MIME_TYPE, "text/csv"); put(MediaStore.Downloads.RELATIVE_PATH, "Download/SpeedCamGPS") }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
             contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(samples.joinToString("\n")) }
         } catch (e: Exception) { statusText.text = "Video sparad; GPS-logg kunde inte sparas" }
