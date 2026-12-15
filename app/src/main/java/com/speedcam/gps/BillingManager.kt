@@ -7,6 +7,7 @@ import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
 import com.android.billingclient.api.BillingFlowParams
 import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.PendingPurchasesParams
 import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.PurchasesUpdatedListener
@@ -35,6 +36,10 @@ class BillingManager(
 
     private var billingClient: BillingClient? = null
     private var productDetails: ProductDetails? = null
+    private var connecting = false
+
+    /** Sant när produktfrågan till Play har besvarats (även med "finns inte"). */
+    private var productQueryDone = false
 
     /** Senast kända pris från Play, t.ex. "49,00 kr". Null tills Play svarat. */
     var formattedPrice: String? = null
@@ -49,26 +54,41 @@ class BillingManager(
         if (previous != purchased) onPurchasedChanged(purchased)
     }
 
-    /** Ansluter till Play och verifierar köp + hämtar pris. Säker att anropa flera gånger. */
+    /**
+     * Ansluter till Play och verifierar köp + hämtar pris. Säker att
+     * anropa flera gånger. Om anslutningen brutits (Play-tjänsten dog,
+     * uppdaterades osv.) återansluter nästa anrop – tidigare returnerade
+     * start() direkt när en klient fanns, så köp/återställ var döda till
+     * appomstart efter en disconnect (v10.36).
+     */
     fun start() {
-        if (billingClient != null) return
-        val client = BillingClient.newBuilder(appContext)
+        val existing = billingClient
+        if (existing != null && (existing.isReady || connecting)) return
+        val client = existing ?: BillingClient.newBuilder(appContext)
             .setListener(this)
-            .enablePendingPurchases()
+            .enablePendingPurchases(
+                PendingPurchasesParams.newBuilder()
+                    .enableOneTimeProducts()
+                    .build()
+            )
             .build()
-        billingClient = client
+            .also { billingClient = it }
+        connecting = true
         client.startConnection(object : BillingClientStateListener {
             override fun onBillingSetupFinished(result: BillingResult) {
+                connecting = false
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
                     queryPurchases { _, _ -> }
                     queryProductDetails()
                 }
                 // Misslyckad anslutning (t.ex. ingen Play-butik): behåll
                 // cachen och låt appen fungera som gratis/testläge.
+                // Nästa start()/köp/återställ försöker igen.
             }
 
             override fun onBillingServiceDisconnected() {
-                // Play återansluter vid nästa start(); cachen gäller under tiden.
+                connecting = false
+                // Cachen gäller under tiden; nästa start() återansluter.
             }
         })
     }
@@ -76,6 +96,9 @@ class BillingManager(
     fun close() {
         runCatching { billingClient?.endConnection() }
         billingClient = null
+        connecting = false
+        productDetails = null
+        productQueryDone = false
     }
 
     private fun queryProductDetails() {
@@ -92,6 +115,7 @@ class BillingManager(
             .build()
         runCatching {
             client.queryProductDetailsAsync(params) { result, detailsList ->
+                productQueryDone = true
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
                     productDetails = detailsList.firstOrNull()
                     formattedPrice =
@@ -133,7 +157,9 @@ class BillingManager(
 
     /** Återställ köp: samma kontroll som vid start, med tydligt svar. */
     fun restorePurchases(onResult: (Boolean, String?) -> Unit) {
-        if (billingClient == null) start()
+        // Återanslut om tjänsten brutits; queryPurchases svarar ärligt
+        // om anslutningen inte hunnit bli klar än.
+        start()
         queryPurchases(onResult)
     }
 
@@ -152,9 +178,16 @@ class BillingManager(
         val details = productDetails
         if (details == null) {
             queryProductDetails()
+            // Skilj på "frågan har inte besvarats än" och "produkten
+            // finns verkligen inte" – annars får användaren fel besked
+            // vid en långsam Play-anslutning.
             onError(
-                "Pro-produkten hittades inte hos Google Play ännu. " +
-                    "Den måste skapas i Play Console först (se docs/PRO.md)."
+                if (productQueryDone) {
+                    "Pro-produkten hittades inte hos Google Play ännu. " +
+                        "Den måste skapas i Play Console först (se docs/PRO.md)."
+                } else {
+                    "Hämtar Pro-priset från Google Play – försök igen om en stund"
+                }
             )
             return
         }
