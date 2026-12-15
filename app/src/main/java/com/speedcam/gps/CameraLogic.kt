@@ -184,4 +184,18 @@ object QualityLogic {
         RecordingQualityLevel.HIGH -> 1
         RecordingQualityLevel.MAX -> 2
     }
+
+    /**
+     * Kvalitetsnivåer att försöka i ordning, aldrig över målnivån.
+     * CameraX FallbackStrategy.lowerQualityOrHigherThan kan annars gå
+     * ÖVER vald kvalitet om den saknas (t.ex. 4K i stället för 1080p på
+     * en telefon utan FHD-stöd för linsen) – det skulle kringgå
+     * Pro-låset på Max och ge oväntat stora filer. Nivå -1 = SD.
+     */
+    fun orderedLevels(level: RecordingQualityLevel, legacyHd: Boolean): List<Int> =
+        when (targetLevel(level, legacyHd)) {
+            2 -> listOf(2, 1)
+            1 -> listOf(1, 0, -1)
+            else -> listOf(0, -1)
+        }
 }
