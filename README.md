@@ -2,7 +2,7 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.32-buffertfix** (`versionCode 39`; 10.30 reserverad för bakgrundsfixen)  
+Aktuell version: **10.33-fokus** (`versionCode 40`; 10.30 reserverad för bakgrundsfixen)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
@@ -15,6 +15,10 @@ Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för
   med aktiv stabilisering visad i statusraden; valbart Av / Hårdvara /
   Hårdvara + digital exportstabilisering
 - Bildkvalitet Standard/Hög (1080p)/Max (4K med fallback till 1080p)
+- Autofokus på bildens mitt (standard, omfokusering var 3:e sekund +
+  kontinuerlig video-AF där linsen stöder det) och tryck på
+  förhandsvisningen för fokus där du trycker, med automatisk
+  återgång till mitten efter 5 sekunder; valbart Mitten/Auto (v10.33)
 - Samtidig front- och bakkamera på telefoner som stöder concurrent camera; frontvideon sparas som separat fil
 - Live-HUD med GPS-hastighet och tydlig status för sökande/gammal GPS
 - G-kraftsmätare
