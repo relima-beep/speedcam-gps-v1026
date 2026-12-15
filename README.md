@@ -2,10 +2,24 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.36-profix** (`versionCode 43`; 10.30 reserverad för bakgrundsfixen)  
+Aktuell version: **10.37-sprak** (`versionCode 44`; 10.30 reserverad för bakgrundsfixen)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
+
+- Språkval (v10.37): 16 språk + systemstandard (svenska, engelska,
+  kinesiska, arabiska med RTL, ryska, tyska, franska, spanska,
+  portugisiska, italienska, nederländska, polska, turkiska, hindi,
+  japanska, koreanska) under Inställningar → Språk; hela UI:t och
+  HUD-inbränningens etiketter byter språk direkt
+- Profiler (v10.37): skapa/döp om/ta bort/växla profil med ett tryck
+  (förvalda Bil, Motorcykel, Parkering); varje profil sparar sina
+  inställningar, språk och Pro är globala, befintliga inställningar
+  migreras till en Standard-profil
+- Startguide (v10.37): vid nyinstallation frågar appen om språk,
+  profil och viktigaste inställningarna; kan hoppas över, visas
+  aldrig igen, kan köras om från Inställningar → Startguide och
+  tvingas inte på vid uppgradering
 
 - CameraX-video med val av kamera/fysiskt objektiv, auto-val av bästa
   linsen (huvudlins + OIS/EIS) och läget "Alla linser samtidigt" som
