@@ -2,7 +2,7 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.33-fokus** (`versionCode 40`; 10.30 reserverad för bakgrundsfixen)  
+Aktuell version: **10.34-hud** (`versionCode 41`; 10.30 reserverad för bakgrundsfixen)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
@@ -58,6 +58,11 @@ Inställningen **Originalvideo och HUD-export** styr:
 
 - **Behåll originalvideo efter export** – på som standard. Stängs den av tas originalet bort först efter lyckad och verifierad export.
 - **Bränn in GPS-HUD** – på som standard. Om både HUD och stabilisering är av kodas videon inte om alls, oavsett startorsak.
+- Filmlistan märker varje film ärligt (v10.34): `✓ HUD INBRÄND` för
+  exportkopian, `ORIGINAL · UTAN HUD` för originalet, plus
+  `⏳ HUD EXPORTERAS`, `HUD VID LÅS/SPARA` för väntande buffertsegment
+  och `⚠ HUD-EXPORT MISSLYCKADES` om inbränningen misslyckades trots
+  omförsök. En film utan HUD är alltså aldrig tyst.
 
 Exakta koordinater kan finnas inbrända i exporterad video och i CSV-filen. Tänk på det före delning.
 
