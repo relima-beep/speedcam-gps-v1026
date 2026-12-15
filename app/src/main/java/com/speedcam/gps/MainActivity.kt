@@ -44,7 +44,11 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.MeteringPoint
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.core.ConcurrentCamera
 import androidx.camera.core.UseCaseGroup
@@ -111,6 +115,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var frontRecording: Recording? = null
     private var extraCaptures: List<ExtraLensCapture> = emptyList()
     private var activeStabilizationLabel = "av"
+    // Fokus (v10.33): kontinuerlig mittfokus + tryck för fokus.
+    private var mainCamera: Camera? = null
+    private var frontCamera: Camera? = null
+    private var extraCameras: List<Camera> = emptyList()
+    private val focusState = FocusStateMachine()
+    private val focusHandler = Handler(Looper.getMainLooper())
+    private var focusInFlight = false
+    private lateinit var focusRing: View
+    private val focusTicker = object : Runnable {
+        override fun run() {
+            applyFocusAction(focusState.tick(SystemClock.elapsedRealtime()))
+            focusHandler.postDelayed(this, 500L)
+        }
+    }
     private var allLensesRequested = false
     private var dualEnabled = true
     private var concurrentSupported = false
@@ -338,6 +356,30 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             )
         }
         root.addView(shade, FrameLayout.LayoutParams(-1, -1))
+
+        // Fokusindikator (v10.33): ring på tryckpunkten som bleknar bort.
+        focusRing = View(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), Color.parseColor("#FFD54F"))
+            }
+            visibility = View.GONE
+            isClickable = false
+        }
+        root.addView(focusRing, FrameLayout.LayoutParams(dp(72), dp(72)))
+        // Tryck på förhandsvisningen = fokus där. Knappar och paneler
+        // ligger ovanpå och tar sina egna tryck först, så det här
+        // krockar inte med befintliga kontroller.
+        previewView.setOnTouchListener { view, event ->
+            if (event.action == android.view.MotionEvent.ACTION_UP &&
+                !blackScreenEnabled && view.width > 0 && view.height > 0 &&
+                !isInsidePip(event.x, event.y)
+            ) {
+                onPreviewTap(event.x, event.y)
+            }
+            true
+        }
 
         frameText = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 13f; setTypeface(typeface, Typeface.BOLD)
@@ -947,6 +989,121 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     private fun lensMode(): LensMode =
         LensMode.fromPref(videoPrefs().getInt("lens_mode", 0))
 
+    private fun focusMode(): FocusMode =
+        FocusMode.fromPref(videoPrefs().getInt("focus_mode", 0))
+
+    /** Sant om punkten (i förhandsvisningens koordinater) är i PiP-rutan. */
+    private fun isInsidePip(x: Float, y: Float): Boolean {
+        if (!::pipFrame.isInitialized || pipFrame.visibility != View.VISIBLE) return false
+        return x >= pipFrame.left && x <= pipFrame.right &&
+            y >= pipFrame.top && y <= pipFrame.bottom
+    }
+
+    /** Tryck på förhandsvisningen: fokus där, ring visas, återgång om 5 s. */
+    private fun onPreviewTap(x: Float, y: Float) {
+        val camera = mainCamera ?: return
+        val now = SystemClock.elapsedRealtime()
+        focusState.setMode(focusMode())
+        focusState.onTap(x / previewView.width, y / previewView.height, now)
+        showFocusRing(x, y)
+        statusText.text = "◎ ${FocusLogic.label(focusState.mode, tapActive = true)}"
+        val point = runCatching { previewView.meteringPointFactory.createPoint(x, y) }.getOrNull()
+            ?: return
+        startMetering(camera, point, autoCancel = false)
+    }
+
+    private fun showFocusRing(x: Float, y: Float) {
+        val size = dp(72)
+        focusRing.layoutParams = FrameLayout.LayoutParams(size, size).apply {
+            leftMargin = (x - size / 2f).toInt()
+            topMargin = (y - size / 2f).toInt()
+        }
+        focusRing.animate().cancel()
+        focusRing.alpha = 1f
+        focusRing.scaleX = 1.25f
+        focusRing.scaleY = 1.25f
+        focusRing.visibility = View.VISIBLE
+        focusRing.animate().scaleX(1f).scaleY(1f).setDuration(180L).start()
+        focusHandler.removeCallbacks(hideFocusRing)
+        focusHandler.postDelayed(hideFocusRing, 900L)
+    }
+
+    private val hideFocusRing = Runnable {
+        focusRing.animate().alpha(0f).setDuration(300L)
+            .withEndAction { focusRing.visibility = View.GONE }.start()
+    }
+
+    /** Utför fokusbeslutet från den rena logiken; fel sväljs alltid. */
+    private fun applyFocusAction(action: FocusAction) {
+        when (action) {
+            FocusAction.NONE -> Unit
+            FocusAction.FOCUS_CENTER -> focusCenterNow()
+            FocusAction.RELEASE_TO_AUTO -> {
+                runCatching { mainCamera?.cameraControl?.cancelFocusAndMetering() }
+                if (recording == null) {
+                    statusText.text = "◎ ${FocusLogic.label(focusState.mode, tapActive = false)}"
+                }
+            }
+        }
+    }
+
+    /**
+     * Fokuserar huvudlinsen på mitten (AF+AE+AWB, ingen auto-cancel så
+     * punkten ligger kvar) och ger front-/extralinser samma mittpunkt
+     * där det går. Upprepas av tickern var tredje sekund i CENTER-läge,
+     * så bilden aldrig ligger ofokuserad länge.
+     */
+    private fun focusCenterNow() {
+        val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+        val center = factory.createPoint(FocusLogic.CENTER_X, FocusLogic.CENTER_Y)
+        mainCamera?.let { startMetering(it, center, autoCancel = false) }
+        frontCamera?.let { startMetering(it, center, autoCancel = false) }
+        extraCameras.forEach { startMetering(it, center, autoCancel = false) }
+        if (recording == null && focusState.mode == FocusMode.CENTER) {
+            // Diskret status bara när inspelningsstatus inte äger raden;
+            // uppdatera inte om något annat (t.ex. kamerafel) visas.
+            val current = statusText.text?.toString().orEmpty()
+            if (current.startsWith("◎")) {
+                statusText.text = "◎ FOKUS MITTEN · STAB $activeStabilizationLabel"
+            }
+        }
+    }
+
+    /**
+     * Startar en metering-åtgärd utan att någonsin krascha: den kan
+     * misslyckas eller avbrytas vid lins-/segmentbyte, och då tar
+     * nästa tick (eller nästa bindning) om det. En pågående åtgärd
+     * för huvudlinsen hoppas över i stället för att köas.
+     */
+    private fun startMetering(camera: Camera, point: MeteringPoint, autoCancel: Boolean) {
+        val isMain = camera === mainCamera
+        if (isMain && focusInFlight) return
+        val action = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or
+                FocusMeteringAction.FLAG_AWB,
+        ).apply {
+            if (autoCancel) setAutoCancelDuration(FocusLogic.TAP_HOLD_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            else disableAutoCancel()
+        }.build()
+        runCatching {
+            val future = camera.cameraControl.startFocusAndMetering(action)
+            if (isMain) {
+                focusInFlight = true
+                future.addListener({ focusInFlight = false }, ContextCompat.getMainExecutor(this))
+            }
+        }.onFailure { if (isMain) focusInFlight = false }
+    }
+
+    /** Startar fokusloopen efter bindning/linsbyte med omedelbar fokus. */
+    private fun restartFocusLoop() {
+        focusState.setMode(focusMode())
+        focusState.onCameraBound()
+        focusInFlight = false
+        focusHandler.removeCallbacks(focusTicker)
+        focusHandler.post(focusTicker)
+    }
+
     /** Digital exportstabilisering enligt valt läge (v10.31). */
     private fun effectiveDigitalStrength(): RecordingStabilizer.Strength {
         if (!StabilizationLogic.digitalExportEnabled(stabilizationMode())) {
@@ -978,13 +1135,19 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         val qualitySpinner = spinner(
             arrayOf("Standard (enligt videokvalitet)", "Hög (1080p)", "Max (4K om telefonen klarar)"),
             RecordingQualityLevel.fromPref(prefs.getInt("quality_level", 1)).ordinal)
+        val focusSpinner = spinner(
+            arrayOf("Mitten (kontinuerlig) + tryck för fokus", "Auto (kamerans vanliga) + tryck för fokus"),
+            focusMode().ordinal)
         val note = TextView(this).apply {
             text = "Hårdvarustabilisering använder linsens optiska stabilisering (OIS) och " +
                 "elektronisk videostabilisering där telefonen stöder det; aktiv stabilisering " +
                 "visas i statusraden. Alla linser spelar in parallellt till egna filer med " +
                 "inbränd HUD när telefonen stöder kombinationen – linserna kan inte smältas " +
                 "till en enda bild i realtid. Stöds det inte används vald lins och det sägs " +
-                "tydligt i statusraden. Fler linser och 4K ger större filer och mer värme."
+                "tydligt i statusraden. Fler linser och 4K ger större filer och mer värme. " +
+                "Fokus Mitten håller autofokus på bildens mitt och fokuserar om var tredje " +
+                "sekund; tryck på förhandsvisningen för att fokusera där i stället – efter " +
+                "5 sekunder återgår fokus till mitten."
             textSize = 13f
             setTextColor(Color.DKGRAY)
             setPadding(0, dp(12), 0, 0)
@@ -999,6 +1162,8 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             addView(lensSpinner)
             addView(TextView(this@MainActivity).apply { text = "Bildkvalitet" })
             addView(qualitySpinner)
+            addView(TextView(this@MainActivity).apply { text = "Fokus" })
+            addView(focusSpinner)
             addView(note)
         }
         AlertDialog.Builder(this)
@@ -1010,6 +1175,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     .putInt("stabilization_mode", stabilizationSpinner.selectedItemPosition)
                     .putInt("lens_mode", lensSpinner.selectedItemPosition)
                     .putInt("quality_level", qualitySpinner.selectedItemPosition)
+                    .putInt("focus_mode", focusSpinner.selectedItemPosition)
                     .apply()
                 getSharedPreferences("recording_stabilizer", MODE_PRIVATE).edit()
                     .putInt("strength", digitalSpinner.selectedItemPosition).apply()
@@ -1065,6 +1231,23 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
             } else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
             previewInterop.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
             videoInterop.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
+        }
+        // v10.33: kontinuerlig video-AF där linsen stöder det, så fokus
+        // följer motivet löpande i stället för att fastna ofokuserat.
+        // Mitt-/tryckpunkten sätts separat med FocusMeteringAction.
+        val afModes = camera2Info.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
+        ) ?: intArrayOf()
+        val afMode = when {
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in afModes ->
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes ->
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            else -> null
+        }
+        if (afMode != null) {
+            previewInterop.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+            videoInterop.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
         }
         return previewBuilder.build() to videoBuilder.build()
     }
@@ -1291,6 +1474,9 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                 var boundExtras: List<ExtraLensCapture> = emptyList()
                 var boundFront = false
                 var bound = false
+                // Kameraobjekt för fokus (v10.33), i samma ordning som
+                // konfigurationerna: huvud, extralinser, front.
+                var boundCameras: List<Camera> = emptyList()
                 val attempts = mutableListOf<Pair<Int, Boolean>>()
                 for (count in wantedExtras.size downTo 0) {
                     if (frontPair != null) attempts += count to true
@@ -1324,7 +1510,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                                 this,
                             )
                         }
-                        provider.bindToLifecycle(configs)
+                        boundCameras = provider.bindToLifecycle(configs).cameras
                         boundExtras = extras
                         boundFront = useFront && frontPair != null
                         bound = true
@@ -1335,9 +1521,16 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                 }
                 if (!bound) {
                     provider.unbindAll()
-                    provider.bindToLifecycle(this, selectedSelector, mainPreview, mainVideo)
+                    boundCameras = listOf(
+                        provider.bindToLifecycle(this, selectedSelector, mainPreview, mainVideo))
                 }
                 extraCaptures = boundExtras
+                mainCamera = boundCameras.firstOrNull()
+                extraCameras = boundCameras.drop(1).take(boundExtras.size)
+                frontCamera = if (boundFront) {
+                    boundCameras.getOrNull(1 + boundExtras.size)
+                } else null
+                restartFocusLoop()
                 if (boundFront && frontPair != null) {
                     frontCapture = frontPair.second
                     selfiePreview.visibility = android.view.View.VISIBLE
@@ -1354,7 +1547,7 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
                     selectedIsBack && dualEnabled ->
                         "DUBBEL EJ STÖDD · STAB $activeStabilizationLabel"
                     else -> "KAMERA KLAR · STAB $activeStabilizationLabel"
-                }
+                } + " · ◎ ${FocusLogic.label(focusMode(), tapActive = false)}"
                 cameraModeButton.text = if (frontCapture != null) "DUBBEL PÅ" else "DUBBEL AV"
             } catch (e: Exception) { statusText.text = "Kamerafel: ${e.message}" }
         }, ContextCompat.getMainExecutor(this))
@@ -1364,11 +1557,13 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         super.onStart()
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
         gpsStatusHandler.postDelayed(gpsStatusTicker, 1_000L)
+        if (mainCamera != null) restartFocusLoop()
         startLocation()
     }
 
     override fun onStop() {
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
+        focusHandler.removeCallbacks(focusTicker)
         // GPS i bakgrunden bara vid inspelning eller aktiv vakt/autostart.
         if (recording == null && !parkingGuardActive && !guardFeaturesEnabled()) {
             locationClient.removeLocationUpdates(callback)
@@ -1418,6 +1613,9 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
         // Städa utgångna olåsta buffertsegment från en tidigare session
         // (t.ex. autostopp) innan nya segment börjar rulla.
         cleanupExpiredBuffer()
+        // Omfokusera på mitten vid inspelningsstart (stör inte tryckfokus).
+        focusState.requestCenterRefocus(SystemClock.elapsedRealtime())
+        applyFocusAction(focusState.tick(SystemClock.elapsedRealtime()))
         startSegment()
     }
 
@@ -2242,6 +2440,8 @@ locationSamples.add(CsvLogic.formatRow(elapsed, loc.time, loc.latitude, loc.long
     }
     override fun onDestroy() {
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
+        focusHandler.removeCallbacks(focusTicker)
+        focusHandler.removeCallbacks(hideFocusRing)
         cancelSegmentTimer()
         cancelIncidentCountdown()
         cancelParkingStopTimer()
