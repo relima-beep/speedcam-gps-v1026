@@ -76,4 +76,88 @@ object BufferLogic {
             .filter { it.bufferOwned && !it.locked && it.createdAtMs >= from }
             .map { it.uri }
     }
+
+    // ---- Uppskjuten HUD-export (v10.32) ----
+    // Olåsta buffertsegment omkodas INTE direkt: de ska ändå raderas efter
+    // 2 minuter om inget händer. Original + HUD-sampel väntar i en lista
+    // och exporteras först när segmentet låses (SPARA/ryck) eller sessionen
+    // stoppas med avsikt att behålla. Låsta klipp får alltså fortfarande
+    // allt inbränt, men lång buffertkörning bygger ingen exportkö.
+
+    /** Ett buffertsegment som väntar på eventuellt lås innan HUD-export. */
+    data class PendingBufferSegment(
+        val uri: String,
+        /** Segmentets sluttid – samma tid som registreras i SegmentStore. */
+        val createdAtMs: Long,
+    )
+
+    /**
+     * Sant när exporten ska skjutas upp: bara buffertens egna, olåsta
+     * segment. Låsta segment och alla icke-buffertinspelningar (manuell,
+     * autostart utan buffert, parkering, incident) exporteras direkt.
+     */
+    fun shouldDeferExport(bufferOwned: Boolean, locked: Boolean): Boolean =
+        bufferOwned && !locked
+
+    /**
+     * Väntande segment vars låsning nu ska utlösa HUD-export – exakt de
+     * som låstes, en gång var. Samma regel för huvudlins, front och
+     * extralinser (Alla linser): varje linsfil har sin egen väntande post.
+     */
+    fun pendingToExportOnLock(
+        pending: List<PendingBufferSegment>,
+        lockedUris: Set<String>,
+    ): List<PendingBufferSegment> =
+        pending.filter { it.uri in lockedUris }.distinctBy { it.uri }
+
+    /**
+     * Väntande segment som passerat buffertfönstret olåsta: de ska kastas
+     * (sampel + post) utan att någonsin ha omkodats, samtidigt som
+     * originalfilerna raderas av [expiredBufferUris].
+     */
+    fun pendingExpired(
+        pending: List<PendingBufferSegment>,
+        nowMs: Long,
+        bufferMs: Long = BUFFER_MS,
+    ): List<PendingBufferSegment> {
+        if (bufferMs <= 0L) return emptyList()
+        val cutoff = nowMs - bufferMs
+        return pending.filter { it.createdAtMs in 1..cutoff }
+    }
+
+    /**
+     * Väntande segment som fortfarande är inom fönstret när sessionen
+     * stoppas: de exporteras då (användaren stoppade med avsikt att
+     * behålla, eller autostopp). Utgångna segment ingår inte – de kastas.
+     * Okänd tid (0) behålls hellre än kastas, som i [expiredBufferUris].
+     */
+    fun pendingToKeepOnSessionStop(
+        pending: List<PendingBufferSegment>,
+        nowMs: Long,
+        bufferMs: Long = BUFFER_MS,
+    ): List<PendingBufferSegment> {
+        val expired = pendingExpired(pending, nowMs, bufferMs).map { it.uri }.toSet()
+        return pending.filter { it.uri !in expired }.distinctBy { it.uri }
+    }
+
+    /**
+     * Registreringspost för en exportkopia: ärver segmentets ursprungliga
+     * tid och buffertägande (fångat vid segmentstart/slut), inte exportens
+     * sluttid. En fördröjd export får alltså inget nytt 2-minutersfönster,
+     * och en kopia som blir klar efter buffertstopp raderas/låses ändå
+     * tillsammans med originalet.
+     */
+    fun exportCopyRecord(
+        copyUri: String,
+        sizeBytes: Long,
+        sourceCreatedAtMs: Long,
+        locked: Boolean,
+        bufferOwned: Boolean,
+    ): SegmentRecord = SegmentRecord(
+        uri = copyUri,
+        sizeBytes = sizeBytes.coerceAtLeast(0L),
+        createdAtMs = sourceCreatedAtMs,
+        locked = locked,
+        bufferOwned = bufferOwned,
+    )
 }
