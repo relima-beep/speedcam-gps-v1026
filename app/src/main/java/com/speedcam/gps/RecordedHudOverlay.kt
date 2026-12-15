@@ -19,6 +19,7 @@ class RecordedHudOverlay(
     private val roadMap: Bitmap?,
     private val triggerLabel: String = RecordingTrigger.MANUAL.label,
     private val startedWallMs: Long = 0L,
+    private val language: AppLanguage = AppLanguage.SWEDISH,
 ) : CanvasOverlay(true) {
     private val settings = StaticOverlaySettings.Builder()
         .setBackgroundFrameAnchor(0f, 0f)
@@ -88,12 +89,12 @@ class RecordedHudOverlay(
         // inomhus): HUD:n bränns alltid in, med GPS SÖKER i stället för tomt.
         val coordinates = sample?.let {
             String.format(Locale.US, "GPS %.4f, %.4f", it.latitude, it.longitude)
-        } ?: "GPS SÖKER"
+        } ?: L10n.translate(language, "GPS SÖKER")
         val gForce = sample?.let { String.format(Locale.US, "G  %.2f", it.gForce) } ?: "G  --"
         val stamp = if (startedWallMs > 0L) {
             val time = java.text.SimpleDateFormat("d MMM HH:mm:ss", Locale.getDefault())
                 .format(java.util.Date(startedWallMs + presentationTimeUs / 1000L))
-            "$time · $triggerLabel"
+            "$time · ${L10n.translate(language, triggerLabel)}"
         } else {
             triggerLabel
         }
