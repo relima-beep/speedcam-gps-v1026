@@ -71,7 +71,7 @@ class StabilizedVideoExporter(private val context: Context) {
                 val stabilizationApplied = effect != null
                 val videoEffects = mutableListOf<androidx.media3.common.Effect>()
                 effect?.let(videoEffects::add)
-                if (job.includeHud) videoEffects.add(OverlayEffect(listOf(RecordedHudOverlay(job.samples, job.roadMap, job.triggerLabel, job.startedWallMs))))
+                if (job.includeHud) videoEffects.add(OverlayEffect(listOf(RecordedHudOverlay(job.samples, job.roadMap, job.triggerLabel, job.startedWallMs, LanguageStore.effective(context)))))
                 val temp = File.createTempFile("speedcam_stab_", ".mp4", context.cacheDir)
                 temp.delete()
                 main.post {
@@ -91,29 +91,29 @@ class StabilizedVideoExporter(private val context: Context) {
                                     val saved = runCatching { publish(temp, job.outputTag) }.getOrNull()
                                     temp.delete()
                                     val doneMessage = when {
-                                        saved == null -> "Exportfel; originalet finns kvar"
+                                        saved == null -> LanguageStore.tr(context, "Exportfel; originalet finns kvar")
                                         job.includeHud && job.strength != RecordingStabilizer.Strength.OFF && stabilizationApplied ->
-                                            "Video klar: HUD inbränd och stabilisering exporterad"
+                                            LanguageStore.tr(context, "Video klar: HUD inbränd och stabilisering exporterad")
                                         job.includeHud && job.strength != RecordingStabilizer.Strength.OFF ->
-                                            "Video klar: HUD inbränd; stabilisering kunde inte appliceras"
-                                        job.includeHud -> "Video klar: GPS, hastighet och G-kraft är inbrända"
-                                        stabilizationApplied -> "Stabiliserad video sparad"
-                                        else -> "Video exporterad; stabilisering kunde inte appliceras"
+                                            LanguageStore.tr(context, "Video klar: HUD inbränd; stabilisering kunde inte appliceras")
+                                        job.includeHud -> LanguageStore.tr(context, "Video klar: GPS, hastighet och G-kraft är inbrända")
+                                        stabilizationApplied -> LanguageStore.tr(context, "Stabiliserad video sparad")
+                                        else -> LanguageStore.tr(context, "Video exporterad; stabilisering kunde inte appliceras")
                                     }
                                     main.post { finish(job, saved, doneMessage) }
                                 }
                             }
                             override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                                temp.delete(); finish(job, null, "Videoexporten misslyckades; originalet finns kvar")
+                                temp.delete(); finish(job, null, LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar"))
                             }
                         }).build()
                         transformer!!.start(edited, temp.absolutePath)
                     } catch (e: Exception) {
-                        temp.delete(); finish(job, null, "Export kunde inte starta; originalet finns kvar")
+                        temp.delete(); finish(job, null, LanguageStore.tr(context, "Export kunde inte starta; originalet finns kvar"))
                     }
                 }
             } catch (e: Exception) {
-                main.post { finish(job, null, "Videoanalys misslyckades; originalet finns kvar") }
+                main.post { finish(job, null, LanguageStore.tr(context, "Videoanalys misslyckades; originalet finns kvar")) }
             }
         }
     }
