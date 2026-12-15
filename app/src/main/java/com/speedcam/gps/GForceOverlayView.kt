@@ -26,6 +26,15 @@ class GForceOverlayView(context: Context) : View(context), SensorEventListener {
     private var magnitudeG = 0f
     val currentMagnitudeG: Float get() = magnitudeG
 
+    /** Sant om telefonen har linjär accelerationssensor alls. */
+    val hasSensor: Boolean get() = sensor != null
+
+    // Toppen mellan GPS-sampel, så ryck inte missas i telemetrin (v10.36).
+    private val peakTracker = PeakTracker()
+
+    /** Högsta G sedan förra avläsningen; börjar om från aktuellt värde. */
+    fun consumePeakG(): Float = peakTracker.consumePeak()
+
     init {
         contentDescription = "G-kraft"
         setWillNotDraw(false)
@@ -47,6 +56,7 @@ class GForceOverlayView(context: Context) : View(context), SensorEventListener {
         lateralG = event.values[0] * factor
         forwardG = event.values[1] * factor
         magnitudeG = sqrt(lateralG * lateralG + forwardG * forwardG)
+        peakTracker.offer(magnitudeG)
         postInvalidateOnAnimation()
     }
 
