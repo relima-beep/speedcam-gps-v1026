@@ -2,7 +2,7 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.31-kamera** (`versionCode 38`; 10.30 reserverad för bakgrundsfixen)  
+Aktuell version: **10.32-buffertfix** (`versionCode 39`; 10.30 reserverad för bakgrundsfixen)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
@@ -41,6 +41,12 @@ Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för
   autostartade, parkeringsvakts- och incidentfilmer samt frontvideon –
   med tidsstämpel och startorsak inbrända; utan GPS visas `-- km/h` och
   `GPS SÖKER` i stället för att HUD utelämnas
+- Dashcam-buffert 2 min (standard på): kontinuerliga 30 s-segment raderas
+  automatiskt efter 2 minuter om inget hänt; vid ryck eller SPARA låses
+  upp till 2 min före + 10 s efter. Olåsta buffertsegment omkodas inte
+  med HUD förrän de låses eller bufferten stoppas manuellt (v10.32), så
+  lång körning bygger ingen exportkö. Manuell REC utan buffert stoppas
+  aldrig av ett ryck
 
 ## Viktigt om export
 
