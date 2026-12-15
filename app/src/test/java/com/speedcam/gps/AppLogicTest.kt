@@ -35,17 +35,25 @@ class AppLogicTest {
 
     @Test
     fun csv_headerAndRowFormat() {
-        assertEquals("elapsed_ms,utc_ms,latitude,longitude,speed_kmh,accuracy_m", CsvLogic.HEADER)
         assertEquals(
-            "1000,1700000000000,59.0,18.0,36.00,5.0",
+            "elapsed_ms,utc_ms,latitude,longitude,speed_kmh,accuracy_m,g_force",
+            CsvLogic.HEADER,
+        )
+        assertEquals(
+            "1000,1700000000000,59.0,18.0,36.00,5.0,",
             CsvLogic.formatRow(1_000L, 1_700_000_000_000L, 59.0, 18.0, 36.0, 5.0f),
+        )
+        // G-kraft skrivs när den finns (v10.35, för bevisklipp).
+        assertEquals(
+            "1000,1700000000000,59.0,18.0,36.00,5.0,3.50",
+            CsvLogic.formatRow(1_000L, 1_700_000_000_000L, 59.0, 18.0, 36.0, 5.0f, 3.5f),
         )
     }
 
     @Test
     fun csv_unknownSpeedIsEmptyNeverNaNOrZero() {
         val row = CsvLogic.formatRow(0L, 0L, 59.0, 18.0, null, 9.9f)
-        assertEquals("0,0,59.0,18.0,,9.9", row)
+        assertEquals("0,0,59.0,18.0,,9.9,", row)
         assertTrue(CsvLogic.formatRow(0L, 0L, 59.0, 18.0, Double.NaN, 1f).contains(",,"))
         assertTrue(CsvLogic.formatRow(0L, 0L, 59.0, 18.0, Double.POSITIVE_INFINITY, 1f).contains(",,"))
         assertTrue(CsvLogic.formatRow(0L, 0L, 59.0, 18.0, -3.0, 1f).contains(",,"))
