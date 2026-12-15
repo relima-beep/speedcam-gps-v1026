@@ -106,10 +106,16 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
         save(records().filterNot { it.uri == uri.toString() })
     }
 
-    /** Låser buffertsegmenten inom fönstret före en händelse (upp till 2 min). */
+    /**
+     * Låser buffertsegmenten inom fönstret före en händelse (2 min gratis,
+     * 5 min med Pro – fönstret skickas in av anroparen, v10.35).
+     */
     @Synchronized
-    fun lockBufferWindow(eventMs: Long = System.currentTimeMillis()): Int {
-        val toLock = BufferLogic.bufferUrisToLock(records(), eventMs).toSet()
+    fun lockBufferWindow(
+        eventMs: Long = System.currentTimeMillis(),
+        bufferMs: Long = BufferLogic.BUFFER_MS,
+    ): Int {
+        val toLock = BufferLogic.bufferUrisToLock(records(), eventMs, bufferMs).toSet()
         if (toLock.isEmpty()) return 0
         save(records().map { if (it.uri in toLock) it.copy(locked = true) else it })
         return toLock.size
@@ -128,12 +134,16 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
     }
 
     /**
-     * Raderar buffertens egna olåsta segment äldre än 2 minuter.
+     * Raderar buffertens egna olåsta segment äldre än buffertfönstret
+     * (2 min gratis, 5 min med Pro, v10.35).
      * Låsta/manuellt sparade/oregisterade filer rörs aldrig.
      */
     @Synchronized
-    fun deleteExpiredBuffer(nowMs: Long = System.currentTimeMillis()): Int {
-        val expired = BufferLogic.expiredBufferUris(records(), nowMs).toSet()
+    fun deleteExpiredBuffer(
+        nowMs: Long = System.currentTimeMillis(),
+        bufferMs: Long = BufferLogic.BUFFER_MS,
+    ): Int {
+        val expired = BufferLogic.expiredBufferUris(records(), nowMs, bufferMs).toSet()
         if (expired.isEmpty()) return 0
         var deleted = 0
         for (uri in expired) {
