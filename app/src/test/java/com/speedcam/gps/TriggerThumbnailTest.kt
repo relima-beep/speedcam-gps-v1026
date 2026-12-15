@@ -103,35 +103,45 @@ class TriggerThumbnailTest {
     @Test
     fun badge_lockedAndTriggerAndKind() {
         assertEquals(
-            "🔒 LÅST · 🅿 PARKERING · HUD",
+            "🔒 LÅST · 🅿 PARKERING · ✓ HUD INBRÄND",
             VideoLabelLogic.badge("SpeedCam_EDITED_PARKERING_1700000000000.mp4", locked = true),
         )
+        // Original märks alltid som utan HUD (v10.34) – aldrig tyst.
         assertEquals(
-            "⚠ INCIDENT",
+            "⚠ INCIDENT · ORIGINAL · UTAN HUD",
             VideoLabelLogic.badge("SpeedCam_INCIDENT_1700000000000.mp4", locked = false),
         )
         assertEquals(
-            "▶ AUTOSTART · HUD",
+            "▶ AUTOSTART · ✓ HUD INBRÄND",
             VideoLabelLogic.badge("SpeedCam_EDITED_AUTOSTART_1700000000000.mp4", locked = false),
         )
         assertEquals(
-            "🤳 FRONT",
+            "🤳 FRONT · ORIGINAL · UTAN HUD",
             VideoLabelLogic.badge("SpeedCam_SELFIE_MANUELL_1700000000000.mp4", locked = false),
         )
-        assertEquals("🔒 LÅST", VideoLabelLogic.badge("SpeedCam_1700000000000.mp4", locked = true))
+        assertEquals(
+            "🔒 LÅST · ORIGINAL · UTAN HUD",
+            VideoLabelLogic.badge("SpeedCam_1700000000000.mp4", locked = true),
+        )
     }
 
     @Test
-    fun badge_plainManualVideoHasNoBadge() {
-        assertNull(VideoLabelLogic.badge("SpeedCam_MANUELL_1700000000000.mp4", locked = false))
-        assertNull(VideoLabelLogic.badge("SpeedCam_1700000000000.mp4", locked = false))
+    fun badge_plainManualOriginalIsMarkedWithoutHud() {
+        assertEquals(
+            "ORIGINAL · UTAN HUD",
+            VideoLabelLogic.badge("SpeedCam_MANUELL_1700000000000.mp4", locked = false),
+        )
+        assertEquals(
+            "ORIGINAL · UTAN HUD",
+            VideoLabelLogic.badge("SpeedCam_1700000000000.mp4", locked = false),
+        )
         assertNull(VideoLabelLogic.badge("", locked = false))
     }
 
     @Test
     fun badge_caseInsensitive() {
         assertEquals(
-            "🅿 PARKERING",
+            "🅿 PARKERING · ORIGINAL · UTAN HUD",
             VideoLabelLogic.badge("speedcam_parkering_1.mp4", locked = false),
         )
     }
