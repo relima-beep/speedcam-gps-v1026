@@ -1,0 +1,41 @@
+package com.speedcam.gps
+
+import android.content.Context
+import java.util.Locale
+
+/**
+ * Globala val som aldrig ingår i profiler (v10.37): språk och
+ * onboarding-status. Pro/testupplåsning lagras separat och är också
+ * global.
+ */
+object LanguageStore {
+    const val PREFS_NAME = "speedcam_global"
+    const val KEY_LANGUAGE = "language"
+    const val KEY_ONBOARDING_DONE = "onboarding_done"
+
+    fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** Användarens språkval (SYSTEM om inget valt). */
+    fun choice(context: Context): AppLanguage =
+        AppLanguage.fromCode(prefs(context).getString(KEY_LANGUAGE, null))
+
+    fun setChoice(context: Context, language: AppLanguage) {
+        prefs(context).edit().putString(KEY_LANGUAGE, language.code).apply()
+    }
+
+    /** Effektivt språk efter systemfallback. */
+    fun effective(context: Context): AppLanguage =
+        L10n.resolve(choice(context), Locale.getDefault().language)
+
+    /** Översätter svensk originaltext till effektivt språk. */
+    fun tr(context: Context, source: String): String =
+        L10n.translate(effective(context), source)
+
+    fun onboardingDone(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONBOARDING_DONE, false)
+
+    fun setOnboardingDone(context: Context) {
+        prefs(context).edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
+    }
+}
