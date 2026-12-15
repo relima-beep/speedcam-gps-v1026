@@ -162,6 +162,25 @@ class HudExportLogicTest {
         )
     }
 
+    @Test
+    fun lateSegmentInLockWindow_proFiveMinuteWindow() {
+        // Regression v10.36: med Pro-buffert 5 min ska sent avslutad
+        // lins som startade 3 min före SPARA höra till låsfönstret.
+        val event = 2_000_000L
+        assertTrue(
+            HudExportLogic.lateSegmentInLockWindow(
+                bufferOwned = true, segmentStartedMs = event - 180_000L,
+                lockEventMs = event, bufferMs = 300_000L,
+            ),
+        )
+        assertFalse(
+            HudExportLogic.lateSegmentInLockWindow(
+                bufferOwned = true, segmentStartedMs = event - 180_000L,
+                lockEventMs = event, bufferMs = 120_000L,
+            ),
+        )
+    }
+
     // --- Incident låser alla linser + klara HUD-kopior ---
 
     @Test
