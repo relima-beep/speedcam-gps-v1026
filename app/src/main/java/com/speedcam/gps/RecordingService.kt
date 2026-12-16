@@ -42,10 +42,20 @@ class RecordingService : Service() {
 
     private fun createChannel() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+        // Kanalnamn/beskrivning på valt språk (v10.38). Kanalen skapas
+        // om vid varje start: Android uppdaterar då namn/beskrivning på
+        // befintlig kanal, så språkbyte slår igenom även här – tidigare
+        // skapades kanalen en gång på svenska och bytte aldrig språk.
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "SpeedCam inspelning och vakt", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Visas medan SpeedCam spelar in eller vaktar"
+            NotificationChannel(
+                CHANNEL_ID,
+                LanguageStore.tr(this, "SpeedCam inspelning och vakt"),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = LanguageStore.tr(
+                    this@RecordingService,
+                    "Visas medan SpeedCam spelar in eller vaktar",
+                )
                 setShowBadge(false)
             }
         )
