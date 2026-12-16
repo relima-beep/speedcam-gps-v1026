@@ -10,7 +10,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.StaticOverlaySettings
+import androidx.media3.common.OverlaySettings
+import androidx.media3.common.VideoCompositorSettings
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
@@ -30,6 +34,7 @@ class StabilizedVideoExporter(private val context: Context) {
                            val useHevc: Boolean, val includeHud: Boolean,
                            val triggerLabel: String, val startedWallMs: Long,
                            val outputTag: String,
+                           val pipUri: Uri?,
                            val result: (Uri?, String) -> Unit)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -47,6 +52,7 @@ class StabilizedVideoExporter(private val context: Context) {
         triggerLabel: String = RecordingTrigger.MANUAL.label,
         startedWallMs: Long = 0L,
         outputTag: String = RecordingTrigger.MANUAL.fileTag,
+        pipUri: Uri? = null,
         result: (Uri?, String) -> Unit,
     ) {
         if ((strength == RecordingStabilizer.Strength.OFF && !includeHud) || uri == Uri.EMPTY) {
@@ -55,7 +61,7 @@ class StabilizedVideoExporter(private val context: Context) {
             return
         }
         main.post {
-            queue.add(Job(uri, strength, samples, roadMap, useHevc, includeHud, triggerLabel, startedWallMs, outputTag, result))
+            queue.add(Job(uri, strength, samples, roadMap, useHevc, includeHud, triggerLabel, startedWallMs, outputTag, pipUri, result))
             next()
         }
     }
@@ -78,6 +84,18 @@ class StabilizedVideoExporter(private val context: Context) {
                     try {
                         val edited = EditedMediaItem.Builder(MediaItem.fromUri(job.uri))
                             .setEffects(Effects(emptyList(), videoEffects)).build()
+                        // Bild-i-bild (v10.43): frontfilmen som overlay
+                        // uppe till höger på bakfilmens HUD-export.
+                        // Frontsekvensen är ljudlös (ljudet kommer från
+                        // bakfilmen) och originalen behålls separat.
+                        val composition = job.pipUri?.let { pip ->
+                            val frontItem = EditedMediaItem.Builder(MediaItem.fromUri(pip))
+                                .setRemoveAudio(true).build()
+                            Composition.Builder(
+                                EditedMediaItemSequence(listOf(frontItem)),
+                                EditedMediaItemSequence(listOf(edited)),
+                            ).setVideoCompositorSettings(pipCompositorSettings()).build()
+                        }
                         val bitrate = if (job.useHevc) 3_500_000 else 5_500_000
                         val encoder = DefaultEncoderFactory.Builder(context)
                             .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(bitrate).build())
@@ -107,7 +125,7 @@ class StabilizedVideoExporter(private val context: Context) {
                                 temp.delete(); finish(job, null, LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar"))
                             }
                         }).build()
-                        transformer!!.start(edited, temp.absolutePath)
+                        if (composition != null) transformer!!.start(composition, temp.absolutePath) else transformer!!.start(edited, temp.absolutePath)
                     } catch (e: Exception) {
                         temp.delete(); finish(job, null, LanguageStore.tr(context, "Export kunde inte starta; originalet finns kvar"))
                     }
@@ -117,6 +135,28 @@ class StabilizedVideoExporter(private val context: Context) {
             }
         }
     }
+    /**
+     * PiP-layout: sekvens 0 = front (overlay, ~30 % bredd, uppe till
+     * höger med marginal), sekvens 1 = bak (bakgrund, full bild).
+     * Utdatastorleken är bakfilmens. Ankare i NDC (-1..1).
+     */
+    private fun pipCompositorSettings(): VideoCompositorSettings =
+        object : VideoCompositorSettings {
+            override fun getOutputSize(inputSizes: List<android.util.Size>): android.util.Size =
+                inputSizes.getOrElse(1) { inputSizes.first() }
+
+            override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings =
+                if (inputId == 0) {
+                    StaticOverlaySettings.Builder()
+                        .setScale(0.30f, 0.30f)
+                        .setOverlayFrameAnchor(1f, 1f)
+                        .setBackgroundFrameAnchor(0.94f, 0.94f)
+                        .build()
+                } else {
+                    StaticOverlaySettings.Builder().build()
+                }
+        }
+
     private fun finish(job: Job, uri: Uri?, message: String) {
         transformer = null; running = false
         try { job.result(uri, message) } finally { next() }

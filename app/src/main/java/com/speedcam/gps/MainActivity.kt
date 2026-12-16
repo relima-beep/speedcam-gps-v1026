@@ -74,6 +74,14 @@ import java.util.Locale
 
 /** MVP: rear-camera video + microphone + live GPS HUD. Does not request audio focus. */
 class MainActivity : ComponentActivity(), SensorEventListener {
+    companion object {
+        /**
+         * Sant medan en session/vakt pågår (v10.43). En ny aktivitets-
+         * instans (efter att den gamla förstörts i bakgrunden) får
+         * aldrig unbindAll:a kameran mitt i inspelningen.
+         */
+        @Volatile var sessionRunning: Boolean = false
+    }
     // Språk/profiler/onboarding (v10.37). Språk och Pro är globala,
     // profiler sparar övriga inställningar (se ProfileLogic).
     private var appLanguage: AppLanguage = AppLanguage.SWEDISH
@@ -151,6 +159,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var selectedLensFacing = CameraSelector.LENS_FACING_BACK
     private var selectedLensPhysical = false
     private var frontCapture: VideoCapture<Recorder>? = null
+    // Preview-use-cases (v10.43): ytan kopplas loss i onStop och på
+    // igen i onStart, medan VideoCapture fortsätter bunden mot
+    // tjänstens livscykel i bakgrunden/släckt skärm.
+    private var mainPreviewUseCase: Preview? = null
+    private var frontPreviewUseCase: Preview? = null
     private var frontRecording: Recording? = null
     private var extraCaptures: List<ExtraLensCapture> = emptyList()
     private var activeStabilizationLabel = "av"
@@ -243,6 +256,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         var locked = false
         /** Sessionen stoppades medan segmentet pågick: exportera vid avslut. */
         var exportOnFinalize = false
+        /** PiP-parning (v10.43): bak-/frontfil för samma segment. */
+        var mainUri: android.net.Uri? = null
+        var frontUri: android.net.Uri? = null
+        /** Bakexport som väntar på frontfilen för PiP-komposition. */
+        var pendingMainExport: (() -> Unit)? = null
     }
 
     /**
@@ -259,6 +277,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val outputTagOverride: String?,
         /** Segmentets sluttid – exportkopian ärver den, inte exportens sluttid. */
         val segmentCreatedAtMs: Long,
+        /** Frontfilm för PiP i exporten (v10.43), null = ingen. */
+        val pipUri: android.net.Uri? = null,
     ) {
         val pending get() = BufferLogic.PendingBufferSegment(
             sourceUri.toString(), segmentCreatedAtMs, state.bufferWindowMs)
@@ -366,6 +386,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      private val callback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             val loc = result.lastLocation ?: return
+            lastLatitude = loc.latitude
+            lastLongitude = loc.longitude
             val kmh = CsvLogic.speedKmh(if (loc.hasSpeed()) loc.speed else null)
             currentKmh = kmh
             lastLocationElapsedMs = SystemClock.elapsedRealtime()
@@ -401,6 +423,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             pendingOnboarding = false
             window.decorView.post { startOnboarding() }
         }
+    }
+
+    private val bluetoothPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted.values.all { it }) {
+            goProStatusText?.text = tr("Söker GoPro…")
+            goPro().startScan()
+        } else {
+            goProStatusText?.text = tr("Bluetooth-behörighet nekades – GoPro kan inte sökas")
+        }
+    }
+
+    private val goProImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importGoProVideo(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -659,8 +696,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // ska däremot få vara flerradig.)
         parkingButton.maxLines = 1
         parkingButton.isSingleLine = true
-        parkingButton.ellipsize = android.text.TextUtils.TruncateAt.END
-        parkingButton.textSize = 9f
+        // Hela texten ska synas (v10.43): auto-size krymper texten
+        // i stället för ellips "..." som i Olegs skärmbild.
+        androidx.core.widget.TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+            parkingButton, 7, 10, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
         parkingButton.setPadding(dp(2), 0, dp(2), 0)
 
         val quickControls = LinearLayout(this).apply {
@@ -728,6 +767,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // Notisbehörighet för foreground service-notisen; appen fungerar utan den.
         if (Build.VERSION.SDK_INT >= 33) permissions += Manifest.permission.POST_NOTIFICATIONS
         permissionLauncher.launch(permissions.toTypedArray())
+        // Notisens SPARA/STOPPA (v10.43) går samma väg som knapparna.
+        RecordingService.saveHandler = { runOnUiThread { saveBufferEvent(incident = false) } }
+        RecordingService.stopHandler = {
+            runOnUiThread { if (sessionActive || recording != null) stopRecording(manualStop = true) }
+        }
         refreshGuardService()
         // Verifiera Pro-köp mot Google Play (cachen gäller offline).
         billingManager.start()
@@ -760,40 +804,105 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         button.background = rounded(Color.parseColor("#D91C1F27"), dp(13).toFloat(), Color.parseColor("#303F424B"), dp(1))
     }
 
+    /**
+     * Inställningar grupperade i sektioner med mörka kort (v10.43,
+     * Olegs önskemål: snyggare och mindre rörigt än den platta
+     * listan). Alla befintliga funktioner kvar, bara struktur:
+     * rubrik + rad med ikon, titel, undertext med aktuellt värde
+     * där det är enkelt, och chevron. Skrollbar så sista posterna
+     * aldrig klipps.
+     */
     private fun showSettingsMenu() {
-        val options = arrayOf(
-            tr("Videokvalitet och filstorlek"),
-            tr("Kamera: stabilisering, linser och kvalitet"),
-            tr("Originalvideo och HUD-export"),
-            tr("Dashcam: segment, loop och hastighetsvarning"),
-            tr("Vakt: autostart, parkering och fartkameror"),
-            tr("Välj kamera och lins"),
-            tr("Senaste filmerna"),
-            tr("Dela senaste video"),
-            tr("Livestream-inställningar"),
-            tr("Svart skärm under inspelning"),
-            tr("Språk") + ": " + LanguageStore.choice(this).nativeName,
-            tr("Profiler") + ": " + activeProfile().name,
-            tr("Startguide"),
-            if (isPro()) "SpeedCam Pro ✓" else "SpeedCam Pro 🔒"
-        )
-        AlertDialog.Builder(this).setTitle(tr("Inställningar"))
-            .setItems(options) { _, index -> when (index) {
-                0 -> showVideoQualitySettings()
-                1 -> showCameraSettings()
-                2 -> showExportSettings()
-                3 -> showDashcamSettings()
-                4 -> showGuardSettings()
-                5 -> showCameraLensPicker()
-                6 -> showRecentVideos()
-                7 -> shareLatestVideo()
-                8 -> showLiveSettings()
-                9 -> toggleBlackScreen()
-                10 -> showLanguageSettings()
-                11 -> showProfiles()
-                12 -> startOnboarding()
-                13 -> showProScreen()
-            } }.setNegativeButton(tr("Stäng"), null).show()
+        val dialog = AlertDialog.Builder(this).create()
+        fun row(icon: String, title: String, subtitle: String?, action: () -> Unit): View {
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            texts.addView(TextView(this).apply {
+                text = title; textSize = 15f; setTextColor(Color.WHITE)
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            if (!subtitle.isNullOrBlank()) texts.addView(TextView(this).apply {
+                text = subtitle; textSize = 12f
+                setTextColor(Color.parseColor("#9AA0AE"))
+            })
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = rounded(Color.parseColor("#1C1F27"), dp(14).toFloat(),
+                    Color.parseColor("#303F424B"), dp(1))
+                isClickable = true
+                setOnClickListener { dialog.dismiss(); action() }
+                addView(TextView(this@MainActivity).apply {
+                    text = icon; textSize = 18f
+                    layoutParams = LinearLayout.LayoutParams(dp(36), -2)
+                })
+                addView(texts)
+                addView(TextView(this@MainActivity).apply {
+                    text = "›"; textSize = 20f
+                    setTextColor(Color.parseColor("#9AA0AE"))
+                })
+            }
+        }
+        fun section(title: String): View = TextView(this).apply {
+            text = title.uppercase()
+            textSize = 11f; letterSpacing = 0.14f
+            setTextColor(Color.parseColor("#8FD3FF"))
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(4), dp(16), dp(4), dp(6))
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(16))
+            setBackgroundColor(Color.parseColor("#111319"))
+            fun addRow(icon: String, title: String, subtitle: String?, action: () -> Unit) {
+                addView(row(icon, title, subtitle, action),
+                    LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            }
+            addView(section(tr("Kamera & video")))
+            addRow("🎥", tr("Videokvalitet och filstorlek"), null) { showVideoQualitySettings() }
+            addRow("📷", tr("Kamera: stabilisering, linser och kvalitet"),
+                if (dualEnabled) tr("DUBBEL PÅ") else tr("DUBBEL AV")) { showCameraSettings() }
+            addRow("🔭", tr("Välj kamera och lins"), lensButton.text.toString()) { showCameraLensPicker() }
+            addRow("🧭", tr("Originalvideo och HUD-export"),
+                if (videoPrefs().getBoolean("pip_enabled", true))
+                    tr("Bild-i-bild i exporten på") else tr("Bild-i-bild i exporten av")) { showExportSettings() }
+            addRow("🎬", tr("Externa kameror"),
+                if (goProBle?.isConnected == true) tr("GoPro ansluten ✓")
+                else if (goProSyncEnabled()) tr("GoPro-synk på") else tr("GoPro-synk av")) { showGoProSettings() }
+            addView(section(tr("Inspelning & buffert")))
+            addRow("⏺", tr("Dashcam: segment, loop och hastighetsvarning"),
+                trf("Buffert %d min", bufferMinutes())) { showDashcamSettings() }
+            addRow("🎙", tr("Röststyrning"),
+                if (videoPrefs().getBoolean("voice_control", false)) tr("På") else tr("Av")) { showVoiceSettings() }
+            addRow("🆘", tr("Olyckslarm (Pro)"),
+                if (videoPrefs().getBoolean("emergency_alert", false)) tr("På") else tr("Av")) { showEmergencySettings() }
+            addRow("⬛", tr("Svart skärm under inspelning"), null) { toggleBlackScreen() }
+            addView(section(tr("Vakt & varningar")))
+            addRow("🛡", tr("Vakt: autostart, parkering och fartkameror"),
+                if (parkingGuardActive) tr("🅿 PARKERINGSVAKT PÅ") else null) { showGuardSettings() }
+            addView(section(tr("Filmer & delning")))
+            addRow("🎞", tr("Senaste filmerna"), null) { showRecentVideos() }
+            addRow("📤", tr("Dela senaste video"), null) { shareLatestVideo() }
+            addRow("🗺", tr("Resedagbok och GPX"), null) { showTripLog() }
+            addRow("📡", tr("Livestream-inställningar"), null) { showLiveSettings() }
+            addView(section(tr("App")))
+            addRow("🌐", tr("Språk"), LanguageStore.choice(this@MainActivity).nativeName) { showLanguageSettings() }
+            addRow("👤", tr("Profiler"), activeProfile().name) { showProfiles() }
+            addRow("🧭", tr("Startguide"), null) { startOnboarding() }
+            addRow("⭐", "SpeedCam Pro",
+                if (isPro()) tr("SpeedCam Pro är aktivt ✓") else "89 kr/mån · 700 kr/år") { showProScreen() }
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#111319"))
+            addView(content)
+        }
+        dialog.setTitle(tr("Inställningar"))
+        dialog.setView(scroll)
+        dialog.setButton(AlertDialog.BUTTON_NEGATIVE, tr("Stäng")) { _, _ -> }
+        dialog.show()
     }
 
     // ---- Språk, profiler och startguide (v10.37) ----
@@ -1536,6 +1645,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             isChecked = prefs.getBoolean(SettingsLogic.KEY_BURN_HUD, SettingsLogic.DEFAULT_BURN_HUD)
             textSize = 16f
         }
+        val pipCheck = android.widget.CheckBox(this).apply {
+            text = tr("Bild-i-bild: frontkamera i exporten")
+            isChecked = prefs.getBoolean("pip_enabled", true)
+            textSize = 16f
+        }
         val note = TextView(this).apply {
             text = tnote("note_export")
             textSize = 13f
@@ -1547,6 +1661,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setPadding(dp(24), dp(8), dp(24), dp(4))
             addView(keepOriginal)
             addView(burnHud)
+            addView(pipCheck)
             addView(note)
         }
         AlertDialog.Builder(this)
@@ -1557,6 +1672,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 prefs.edit()
                     .putBoolean(SettingsLogic.KEY_KEEP_ORIGINAL, keepOriginal.isChecked)
                     .putBoolean(SettingsLogic.KEY_BURN_HUD, burnHud.isChecked)
+                    .putBoolean("pip_enabled", pipCheck.isChecked)
                     .apply()
                 Toast.makeText(this, tr("Exportinställningar sparade"), Toast.LENGTH_SHORT).show()
             }
@@ -1713,6 +1829,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     /** Håller foreground service igång så länge inspelning eller vakt pågår. */
     private fun refreshGuardService() {
+        sessionRunning = recording != null || sessionActive || parkingGuardActive
         when {
             recording != null || sessionActive ->
                 RecordingService.start(this, if (sessionParkingEvent) tr("Parkeringsevent spelas in 🔒") else tr("● Spelar in"))
@@ -2542,6 +2659,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             try {
                 val provider = future.get()
                 if (recording != null) return@addListener
+                // Ny instans medan bakgrundsinspelning pågår (v10.43):
+                // rör inte kamerabindningen, den ägs av tjänsten.
+                if (sessionRunning && mainCamera == null) {
+                    statusText.text = tr("● Spelar in")
+                    return@addListener
+                }
                 provider.unbindAll()
                 cameraLenses = discoverCameraLenses()
                 if (cameraLenses.isEmpty()) throw IllegalStateException("Telefonen visar inga tillgängliga kameror")
@@ -2576,6 +2699,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     selectedSelector.filter(listOf(it)).isNotEmpty()
                 } ?: throw IllegalStateException("${selected.label} saknas i CameraX")
                 val (mainPreview, mainVideo) = makeVideoCapture(selectedInfo, isMain = true)
+                mainPreviewUseCase = mainPreview
+                frontPreviewUseCase = null
                 mainPreview.surfaceProvider = previewView.surfaceProvider
                 videoCapture = mainVideo
                 frontCapture = null
@@ -2633,7 +2758,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             ConcurrentCamera.SingleCameraConfig(
                                 selectedSelector,
                                 UseCaseGroup.Builder().addUseCase(mainPreview).addUseCase(mainVideo).build(),
-                                this,
+                                RecordingService.cameraLifecycleOwner,
                             )
                         )
                         val extras = wantedExtras.take(extraCount)
@@ -2641,7 +2766,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             configs += ConcurrentCamera.SingleCameraConfig(
                                 selectorFor(extra.lens),
                                 UseCaseGroup.Builder().addUseCase(extra.capture).build(),
-                                this,
+                                RecordingService.cameraLifecycleOwner,
                             )
                         }
                         if (useFront && frontPair != null) {
@@ -2650,7 +2775,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                 CameraSelector.DEFAULT_FRONT_CAMERA,
                                 UseCaseGroup.Builder().addUseCase(frontPair.first)
                                     .addUseCase(frontPair.second).build(),
-                                this,
+                                RecordingService.cameraLifecycleOwner,
                             )
                         }
                         boundCameras = provider.bindToLifecycle(configs).cameras
@@ -2665,7 +2790,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 if (!bound) {
                     provider.unbindAll()
                     boundCameras = listOf(
-                        provider.bindToLifecycle(this, selectedSelector, mainPreview, mainVideo))
+                        provider.bindToLifecycle(RecordingService.cameraLifecycleOwner, selectedSelector, mainPreview, mainVideo))
                 }
                 extraCaptures = boundExtras
                 mainCamera = boundCameras.firstOrNull()
@@ -2676,6 +2801,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 restartFocusLoop()
                 if (boundFront && frontPair != null) {
                     frontCapture = frontPair.second
+                    frontPreviewUseCase = frontPair.first
                     selfiePreview.visibility = android.view.View.VISIBLE
                     pipFrame.visibility = View.VISIBLE
                 }
@@ -2698,6 +2824,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onStart() {
         super.onStart()
+        // Koppla på preview-ytorna igen (v10.43) utan ombindning:
+        // inspelningen har fortsatt mot tjänstens livscykel.
+        if (::previewView.isInitialized) {
+            mainPreviewUseCase?.surfaceProvider = previewView.surfaceProvider
+            if (frontCapture != null && ::selfiePreview.isInitialized) {
+                frontPreviewUseCase?.surfaceProvider = selfiePreview.surfaceProvider
+            }
+        }
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
         gpsStatusHandler.postDelayed(gpsStatusTicker, 1_000L)
         if (mainCamera != null) restartFocusLoop()
@@ -2705,6 +2839,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     override fun onStop() {
+        // Koppla loss preview-ytorna (v10.43): aktiviteten försvinner
+        // men VideoCapture är bunden mot tjänsten och fortsätter
+        // spela in med släckt skärm/i bakgrunden.
+        runCatching { mainPreviewUseCase?.surfaceProvider = null }
+        runCatching { frontPreviewUseCase?.surfaceProvider = null }
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
         focusHandler.removeCallbacks(focusTicker)
         // GPS i bakgrunden bara vid inspelning eller aktiv vakt/autostart.
@@ -2798,6 +2937,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         sensorManager.registerListener(this@MainActivity, it, SensorManager.SENSOR_DELAY_GAME)
                     }
                     scheduleSegmentRoll()
+                    startVoiceControl()
+                    syncGoProRecording(start = true)
                 }
                 is VideoRecordEvent.Finalize -> {
                     recording = null
@@ -2848,9 +2989,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         // inställningarna – även utan GPS-sampel (GPS SÖKER).
                         // Undantag (v10.32): olåsta buffertsegment väntar på
                         // lås/stopp i stället för att omkodas direkt.
+                        state.mainUri = sourceUri
                         val exported = handleFinalizedSegment(
                             sourceUri, stabilization, burnHud, keepOriginal, state, locked,
-                            outputTagOverride = if (state.bufferOwned) "BUFFERT_${state.trigger.fileTag}" else null)
+                            outputTagOverride = if (state.bufferOwned) "BUFFERT_${state.trigger.fileTag}" else null,
+                            isMain = true)
                         if (!exported && !restart) statusText.text = tr("Video sparad utan omkodning")
                     }
                     if (!restart) onBufferSessionEnded(state)
@@ -2885,11 +3028,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             if (sessionActive) statusText.text = trf("Selfievideo misslyckades: %s", frontEvent.error)
                         } else {
                             val frontUri = frontEvent.outputResults.outputUri
+                            state.frontUri = frontUri
                             // Frontvideon får samma inbrända HUD som bakvideon,
                             // med segmentets egna sampel och startorsak – och
                             // samma uppskjutna export i buffertläge (v10.32).
                             handleFinalizedSegment(
                                 frontUri, stabilization, burnHud, keepOriginal, state, state.locked)
+                            // Bakexporten väntade på frontfilen för PiP.
+                            state.pendingMainExport?.let { pending ->
+                                state.pendingMainExport = null
+                                pending()
+                            }
                         }
                         // Segmentbyte hann före frontfilens avslut: starta nästa frontsegment nu.
                         val nextState = currentSegmentState
@@ -2978,6 +3127,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         state: SegmentState,
         locked: Boolean,
         outputTagOverride: String? = null,
+        isMain: Boolean = false,
     ): Boolean {
         // Dubblettvakt (v10.42): samma fil hanteras bara en gång, även
         // om Finalize skulle levereras dubbelt för ett segment.
@@ -3040,7 +3190,31 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             deferredBufferExports += DeferredBufferExport(
                 sourceUri, stabilization, burnHud, keepOriginal, state,
                 outputTagOverride, segmentCreatedAtMs,
+                pipUri = if (isMain) pipUriFor(state) else null,
             )
+            cleanupExpiredBuffer()
+            return true
+        }
+        // PiP (v10.43): bakfilmens export väntar kort på frontfilen
+        // så den kan läggas in som bild-i-bild. Frontfilen får ändå
+        // sin egen HUD-kopia och originalen behålls separat. Kommer
+        // ingen frontfilm inom 3 s exporteras bakfilmen som förut.
+        if (isMain && pipEnabled() && frontCapture != null && state.frontUri == null) {
+            state.pendingMainExport = {
+                enqueueExport(
+                    sourceUri, stabilization, burnHud, keepOriginal, state, lockedNow,
+                    outputTagOverride = outputTagOverride,
+                    bufferOwned = state.bufferOwned,
+                    segmentCreatedAtMs = segmentCreatedAtMs,
+                    pipUri = pipUriFor(state),
+                )
+            }
+            segmentHandler.postDelayed({
+                state.pendingMainExport?.let { pending ->
+                    state.pendingMainExport = null
+                    pending()
+                }
+            }, 3_000L)
             cleanupExpiredBuffer()
             return true
         }
@@ -3049,10 +3223,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             outputTagOverride = outputTagOverride,
             bufferOwned = state.bufferOwned,
             segmentCreatedAtMs = segmentCreatedAtMs,
+            pipUri = if (isMain) pipUriFor(state) else null,
         )
         cleanupExpiredBuffer()
         return exported
     }
+
+    private fun pipEnabled(): Boolean =
+        videoPrefs().getBoolean("pip_enabled", true)
+
+    /** Frontfilm för PiP om inställningen är på och filen finns. */
+    private fun pipUriFor(state: SegmentState): android.net.Uri? =
+        if (pipEnabled()) state.frontUri else null
 
     /**
      * Raderar utgångna olåsta buffertsegment och kastar deras väntande
@@ -3108,6 +3290,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 outputTagOverride = deferred.outputTagOverride,
                 bufferOwned = true,
                 segmentCreatedAtMs = deferred.segmentCreatedAtMs,
+                pipUri = deferred.pipUri ?: pipUriFor(deferred.state),
             )
         }
     }
@@ -3147,6 +3330,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 outputTagOverride = deferred.outputTagOverride,
                 bufferOwned = true,
                 segmentCreatedAtMs = deferred.segmentCreatedAtMs,
+                pipUri = deferred.pipUri ?: pipUriFor(deferred.state),
             )
         }
         // Sessionens eget fönster, inte aktuellt (v10.38).
@@ -3175,6 +3359,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         bufferOwned: Boolean = false,
         segmentCreatedAtMs: Long = System.currentTimeMillis(),
         attempt: Int = 0,
+        pipUri: android.net.Uri? = null,
     ): Boolean {
         if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF, state.trigger)) {
             return false
@@ -3198,6 +3383,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             startedWallMs = state.startedWallMs,
             outputTag = HudExportLogic.outputTag(
                 outputTagOverride ?: state.trigger.fileTag, burnHud),
+            pipUri = pipUri,
         ) { uri, message ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
             exportingSourceUris -= sourceUri.toString()
@@ -3804,6 +3990,556 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         startActivity(Intent.createChooser(send, tr("Dela video till…")))
     }
 
+    // ---- Externa kameror / GoPro (v10.43) ----
+
+    private var goProBle: GoProBle? = null
+    private var goProDevices: List<android.bluetooth.BluetoothDevice> = emptyList()
+    private var goProStatusText: TextView? = null
+    private var goProDeviceList: LinearLayout? = null
+
+    private fun goProSyncEnabled(): Boolean =
+        videoPrefs().getBoolean("gopro_sync", false)
+
+    private fun goPro(): GoProBle = goProBle ?: GoProBle(
+        applicationContext,
+        onStatus = { status ->
+            runOnUiThread {
+                val text = when {
+                    status == "connected" -> tr("GoPro ansluten ✓")
+                    status == "connecting" -> tr("Ansluter till GoPro…")
+                    status == "disconnected" -> tr("GoPro frånkopplad")
+                    status == "recording" -> tr("GoPro spelar in ●")
+                    status == "bluetooth_off" -> tr("Bluetooth är avstängt")
+                    status.startsWith("scan_failed") -> tr("GoPro-sökningen misslyckades")
+                    else -> tr("Kunde inte ansluta till GoPro")
+                }
+                goProStatusText?.text = text
+                if (status == "connected" || status == "recording") {
+                    statusText.text = text
+                }
+            }
+        },
+        onDevices = { devices ->
+            runOnUiThread {
+                goProDevices = devices
+                refreshGoProDeviceList()
+            }
+        },
+    ).also { goProBle = it }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun refreshGoProDeviceList() {
+        val list = goProDeviceList ?: return
+        list.removeAllViews()
+        if (goProDevices.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = tr("Ingen GoPro hittad ännu – sätt kameran i parkopplingsläge och sök igen")
+                textSize = 13f
+                setTextColor(Color.DKGRAY)
+            })
+            return
+        }
+        goProDevices.forEach { device ->
+            list.addView(Button(this).apply {
+                text = device.name ?: "GoPro"
+                isAllCaps = false
+                setOnClickListener { goPro().connect(device) }
+            })
+        }
+    }
+
+    private fun showGoProSettings() {
+        val prefs = videoPrefs()
+        val syncCheck = android.widget.CheckBox(this).apply {
+            text = tr("Synka GoPro start/stopp med appens inspelning")
+            isChecked = prefs.getBoolean("gopro_sync", false)
+            textSize = 16f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("gopro_sync", checked).apply()
+            }
+        }
+        val explanation = TextView(this).apply {
+            text = tr("En GoPro kan inte bli en lins i appen. Via Open GoPro (HERO9 och nyare) kan appen hitta kameran via Bluetooth, starta/stoppa dess inspelning synkat med telefonens frontkamera och bränna in HUD i GoPro-filmen efteråt via import. Ingen live-HUD från GoPro. Overifierat mot fysisk kamera ännu.")
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        goProStatusText = TextView(this).apply {
+            text = if (goProBle?.isConnected == true) tr("GoPro ansluten ✓")
+                else tr("Ingen GoPro ansluten")
+            textSize = 14f
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        goProDeviceList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        refreshGoProDeviceList()
+        val scanButton = Button(this).apply {
+            text = tr("Sök GoPro via Bluetooth")
+            isAllCaps = false
+            setOnClickListener { startGoProScan() }
+        }
+        val importButton = Button(this).apply {
+            text = tr("Importera GoPro-film och bränn in HUD")
+            isAllCaps = false
+            setOnClickListener {
+                runCatching {
+                    goProImportLauncher.launch(arrayOf("video/*"))
+                }.onFailure {
+                    Toast.makeText(this@MainActivity,
+                        tr("Kunde inte öppna filväljaren"), Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(explanation)
+            addView(syncCheck)
+            addView(goProStatusText)
+            addView(scanButton)
+            addView(goProDeviceList)
+            addView(importButton)
+        }
+        val scroll = ScrollView(this).apply { addView(layout) }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Externa kameror"))
+            .setView(scroll)
+            .setNegativeButton(tr("Stäng")) { _, _ ->
+                goProBle?.stopScan()
+                goProStatusText = null
+                goProDeviceList = null
+            }
+            .show()
+    }
+
+    private fun startGoProScan() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val needed = listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            ).filter {
+                ContextCompat.checkSelfPermission(this, it) !=
+                    PackageManager.PERMISSION_GRANTED
+            }
+            if (needed.isNotEmpty()) {
+                bluetoothPermissionLauncher.launch(needed.toTypedArray())
+                return
+            }
+        }
+        goProStatusText?.text = tr("Söker GoPro…")
+        if (!goPro().startScan()) {
+            goProStatusText?.text = tr("Bluetooth är avstängt")
+        }
+    }
+
+    /** Synkad GoPro-start/stopp med appens inspelning (av som standard). */
+    private fun syncGoProRecording(start: Boolean) {
+        if (!goProSyncEnabled()) return
+        val ble = goProBle ?: return
+        if (!GoProLogic.shouldSyncShutter(true, ble.state, start)) return
+        if (start) ble.startRecording() else ble.stopRecording()
+    }
+
+    /**
+     * Importerad GoPro-film får HUD inbränd med appens telemetri
+     * (senaste segmentets sampel om de finns, annars ärlig
+     * GPS SÖKER-HUD). Originalet rörs aldrig.
+     */
+    private fun importGoProVideo(uri: android.net.Uri) {
+        val samples = currentSegmentState?.hudSamples?.toList()
+            ?: hudSamples.toList()
+        pendingExports++
+        refreshGuardService()
+        stabilizer.enqueue(
+            uri,
+            RecordingStabilizer.Strength.OFF,
+            samples,
+            null,
+            useHevc = false,
+            includeHud = true,
+            triggerLabel = RecordingTrigger.MANUAL.label,
+            startedWallMs = currentSegmentState?.startedWallMs ?: 0L,
+            outputTag = "GOPRO_HUD",
+        ) { exported, _ ->
+            pendingExports = (pendingExports - 1).coerceAtLeast(0)
+            if (!isDestroyed) {
+                Toast.makeText(
+                    this,
+                    if (exported != null)
+                        tr("GoPro-film klar med inbränd HUD i Movies/SpeedCamGPS")
+                    else tr("HUD kunde inte brännas in i GoPro-filmen – originalet finns kvar"),
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            refreshGuardService()
+        }
+        Toast.makeText(this,
+            tr("Bränner in HUD i GoPro-filmen…"), Toast.LENGTH_LONG).show()
+    }
+
+    // ---- Röststyrning, olyckslarm, resedagbok (v10.43) ----
+
+    private var speechRecognizer: android.speech.SpeechRecognizer? = null
+    private var voiceListening = false
+    private val voiceHandler = Handler(Looper.getMainLooper())
+    private var lastLatitude: Double? = null
+    private var lastLongitude: Double? = null
+
+    private fun voiceControlEnabled(): Boolean =
+        videoPrefs().getBoolean("voice_control", false)
+
+    private fun showVoiceSettings() {
+        val prefs = videoPrefs()
+        val check = android.widget.CheckBox(this).apply {
+            text = tr("Lyssna efter \"spara klipp\" under inspelning")
+            isChecked = prefs.getBoolean("voice_control", false)
+            textSize = 16f
+        }
+        val note = TextView(this).apply {
+            text = tr("Säg \"spara klipp\" eller \"save clip\" så låses bufferten/segmentet som med SPARA-knappen. Mikrofonen används av både inspelningen och taligenkänningen – på vissa telefoner kan ljudet i filmen påverkas. Av som standard.")
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(check)
+            addView(note)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Röststyrning"))
+            .setView(layout)
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara")) { _, _ ->
+                prefs.edit().putBoolean("voice_control", check.isChecked).apply()
+                if (check.isChecked) {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                        != PackageManager.PERMISSION_GRANTED) {
+                        Toast.makeText(this,
+                            tr("Mikrofonbehörighet saknas – röststyrningen kan inte lyssna"),
+                            Toast.LENGTH_LONG).show()
+                    } else if (recording != null) startVoiceControl()
+                } else stopVoiceControl()
+                Toast.makeText(this, tr("Inställningar sparade"), Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    /**
+     * Startar taligenkänningsloopen (v10.43). Lyssnar bara under
+     * inspelning, aldrig under samtal (AudioManager-läge), och
+     * startar om efter varje resultat/fel med liten paus så den
+     * inte hamrar. Nekad mikrofon eller saknad igenkänningstjänst
+     * sägs ärligt i statusraden i stället för att tyst dö.
+     */
+    private fun startVoiceControl() {
+        if (!voiceControlEnabled() || voiceListening) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) {
+            statusText.text = tr("🎙 Mikrofonbehörighet saknas")
+            return
+        }
+        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
+            statusText.text = tr("🎙 Taligenkänning saknas på telefonen")
+            return
+        }
+        val audio = getSystemService(AUDIO_SERVICE) as? AudioManager
+        if (audio != null && audio.mode != AudioManager.MODE_NORMAL) return
+        voiceListening = true
+        val recognizer = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer = recognizer
+        recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val candidates = results?.getStringArrayList(
+                    android.speech.SpeechRecognizer.RESULTS_RECOGNITION)
+                if (VoiceCommandLogic.matchAny(candidates) ==
+                    VoiceCommandLogic.Command.SAVE_CLIP) {
+                    onVoiceSaveCommand()
+                }
+                restartVoiceControlSoon()
+            }
+            override fun onError(error: Int) {
+                // Tystnad/timeout är normalt i bil – starta om lugnt.
+                // Behörighetsfel stoppar loopen ärligt.
+                if (error == android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    stopVoiceControl()
+                    statusText.text = tr("🎙 Mikrofonbehörighet saknas")
+                } else restartVoiceControlSoon()
+            }
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onPartialResults(partialResults: Bundle?) = Unit
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+        listenOnce(recognizer)
+    }
+
+    private fun listenOnce(recognizer: android.speech.SpeechRecognizer) {
+        if (!voiceListening || recording == null) { stopVoiceControl(); return }
+        val audio = getSystemService(AUDIO_SERVICE) as? AudioManager
+        if (audio != null && audio.mode != AudioManager.MODE_NORMAL) {
+            restartVoiceControlSoon()
+            return
+        }
+        val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE,
+                if (appLanguage == AppLanguage.ENGLISH) "en-US" else "sv-SE")
+            putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        runCatching { recognizer.startListening(intent) }
+            .onFailure { restartVoiceControlSoon() }
+    }
+
+    private fun restartVoiceControlSoon() {
+        if (!voiceListening) return
+        voiceHandler.postDelayed({
+            val recognizer = speechRecognizer
+            if (voiceListening && recognizer != null) listenOnce(recognizer)
+        }, 600L)
+    }
+
+    private fun stopVoiceControl() {
+        voiceListening = false
+        voiceHandler.removeCallbacksAndMessages(null)
+        runCatching { speechRecognizer?.cancel() }
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+    }
+
+    /** "Spara klipp" hördes: samma väg som SPARA/incidentlås. */
+    private fun onVoiceSaveCommand() {
+        when {
+            sessionBuffer && recording != null -> saveBufferEvent(incident = false)
+            recording != null -> {
+                // Manuell REC: lås segmentet, stoppa aldrig inspelningen.
+                currentSegmentLocked = true
+                currentSegmentState?.locked = true
+                segmentStore.lock(previousSegmentUri)
+                lastBufferLockEventMs = System.currentTimeMillis()
+                currentSegmentState?.let { state ->
+                    segmentStore.lockWindow(state.startedWallMs - sessionSegmentMs)
+                }
+                releaseDeferredLockedExports()
+                statusText.text = tr("🎙 Klipp låst 🔒")
+                Toast.makeText(this, tr("🎙 Klipp låst 🔒"), Toast.LENGTH_SHORT).show()
+            }
+            else -> Toast.makeText(this,
+                tr("SPARA gäller under buffertinspelning"), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showEmergencySettings() {
+        val prefs = videoPrefs()
+        val check = android.widget.CheckBox(this).apply {
+            text = tr("Förbered nödlarm vid kraftig incident")
+            isChecked = prefs.getBoolean("emergency_alert", false)
+            textSize = 16f
+        }
+        val phone = EditText(this).apply {
+            hint = tr("Nödkontaktens telefonnummer")
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+            setSingleLine(true)
+            setText(prefs.getString("emergency_phone", ""))
+        }
+        val note = TextView(this).apply {
+            text = tr("Pro-funktion. Vid incident förbereds ett SMS med position och kartlänk till nödkontakten – du skickar det själv med ett tryck från notisen. Ingenting skickas automatiskt eller i tysthet. Av som standard.")
+            textSize = 13f
+            setTextColor(Color.DKGRAY)
+            setPadding(0, dp(12), 0, 0)
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+            addView(check)
+            addView(phone)
+            addView(note)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Olyckslarm (Pro)"))
+            .setView(layout)
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Spara")) { _, _ ->
+                val number = phone.text.toString().trim()
+                if (check.isChecked && !EmergencyLogic.isValidPhoneNumber(number)) {
+                    Toast.makeText(this,
+                        tr("Ange ett giltigt telefonnummer till nödkontakten"),
+                        Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                prefs.edit()
+                    .putBoolean("emergency_alert", check.isChecked)
+                    .putString("emergency_phone", number)
+                    .apply()
+                if (check.isChecked && !isPro()) showProScreen()
+                else Toast.makeText(this, tr("Inställningar sparade"), Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    /**
+     * Incident inträffade: förbered nödlarm om Pro + påslaget +
+     * giltig kontakt (v10.43). Larmet skickas aldrig automatiskt –
+     * en notis med förifyllt SMS (position + kartlänk) visas och
+     * användaren trycker själv. Bevisklipp delas separat från
+     * filmlistan när exporten är klar.
+     */
+    private fun maybePrepareEmergencyAlert() {
+        val prefs = videoPrefs()
+        val alert = EmergencyLogic.prepareAlert(
+            isPro = isPro(),
+            enabled = prefs.getBoolean("emergency_alert", false),
+            emergencyContactPhone = prefs.getString("emergency_phone", null),
+            incidentDetected = true,
+            latitude = lastLatitude,
+            longitude = lastLongitude,
+            timeText = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+                .format(java.util.Date()),
+        ) ?: return
+        val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
+            data = android.net.Uri.parse("smsto:${alert.phoneNumber}")
+            putExtra("sms_body", alert.message)
+        }
+        val pending = android.app.PendingIntent.getActivity(this, 4301, smsIntent, android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
+        val manager = getSystemService(android.app.NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            android.app.NotificationChannel(
+                "speedcam_emergency",
+                tr("Olyckslarm"),
+                android.app.NotificationManager.IMPORTANCE_HIGH,
+            )
+        )
+        val notification = androidx.core.app.NotificationCompat.Builder(this, "speedcam_emergency")
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle(tr("🆘 Kraftig incident upptäckt"))
+            .setContentText(tr("Tryck för att skicka nödlarm till din nödkontakt"))
+            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(alert.message))
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+            .addAction(0, tr("Skicka SMS"), pending)
+            .build()
+        runCatching { manager.notify(4301, notification) }
+        statusText.text = tr("🆘 Nödlarm förberett – se notisen")
+    }
+
+    /** Resedagbok: senaste telemetri-CSV:er som körningar + GPX-export. */
+    private fun showTripLog() {
+        Thread {
+            val trips = loadRecentTrips()
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (trips.isEmpty()) {
+                    AlertDialog.Builder(this)
+                        .setTitle(tr("Resedagbok och GPX"))
+                        .setMessage(tr("Inga körningar med GPS-telemetri ännu. Lås ett buffertklipp eller stoppa en inspelning så sparas telemetrin."))
+                        .setNegativeButton(tr("Stäng"), null)
+                        .show()
+                    return@runOnUiThread
+                }
+                val labels = trips.map { trip ->
+                    val summary = TripLogic.summarizeTelemetry(trip.second)
+                    val date = summary.startTimeMs?.let {
+                        java.text.SimpleDateFormat("d MMM HH:mm", Locale.getDefault())
+                            .format(java.util.Date(it))
+                    } ?: trip.first
+                    val km = summary.distanceMeters / 1000.0
+                    val minutes = summary.durationMs / 60_000L
+                    val max = summary.maxSpeedKmh?.let { " · max ${it.toInt()} km/h" } ?: ""
+                    "$date · ${String.format(Locale.US, "%.1f", km)} km · $minutes min$max"
+                }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle(tr("Resedagbok och GPX"))
+                    .setItems(labels) { _, index ->
+                        val trip = trips[index]
+                        exportGpx(trip.first, trip.second)
+                    }
+                    .setNegativeButton(tr("Stäng"), null)
+                    .show()
+            }
+        }.start()
+    }
+
+    /** Läser senaste telemetri-CSV:er ur Download/SpeedCamGPS. */
+    private fun loadRecentTrips(): List<Pair<String, List<TelemetryPoint>>> {
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val rows = mutableListOf<Triple<String, android.net.Uri, Long>>()
+        runCatching {
+            contentResolver.query(
+                collection,
+                arrayOf(
+                    MediaStore.Downloads._ID,
+                    MediaStore.Downloads.DISPLAY_NAME,
+                    MediaStore.Downloads.DATE_ADDED,
+                ),
+                "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?",
+                arrayOf("SpeedCam_GPS_%.csv"),
+                "${MediaStore.Downloads.DATE_ADDED} DESC",
+            )?.use { cursor ->
+                while (cursor.moveToNext() && rows.size < 20) {
+                    val id = cursor.getLong(0)
+                    rows += Triple(
+                        cursor.getString(1) ?: "SpeedCam_GPS.csv",
+                        android.content.ContentUris.withAppendedId(collection, id),
+                        cursor.getLong(2),
+                    )
+                }
+            }
+        }
+        return rows.mapNotNull { (name, uri, _) ->
+            val text = runCatching {
+                contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            }.getOrNull() ?: return@mapNotNull null
+            val points = EvidenceLogic.parseCsv(text)
+            if (points.size < 2) null else name to points
+        }
+    }
+
+    /** Exporterar en körning som GPX till Download/SpeedCamGPS och delar den. */
+    private fun exportGpx(sourceName: String, points: List<TelemetryPoint>) {
+        val gpx = GpxLogic.buildFromTelemetry("SpeedCam GPS", points)
+        val stamp = points.firstOrNull()?.utcMs ?: System.currentTimeMillis()
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, "SpeedCam_rutt_$stamp.gpx")
+            put(MediaStore.Downloads.MIME_TYPE, "application/gpx+xml")
+            put(MediaStore.Downloads.RELATIVE_PATH, "Download/SpeedCamGPS")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = runCatching {
+            contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        }.getOrNull()
+        if (uri == null) {
+            Toast.makeText(this, tr("GPX-exporten misslyckades"), Toast.LENGTH_LONG).show()
+            return
+        }
+        val written = runCatching {
+            contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(gpx) }
+            contentResolver.update(uri,
+                ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            true
+        }.getOrDefault(false)
+        if (!written) {
+            runCatching { contentResolver.delete(uri, null, null) }
+            Toast.makeText(this, tr("GPX-exporten misslyckades"), Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this,
+            tr("GPX sparad i Download/SpeedCamGPS"), Toast.LENGTH_LONG).show()
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/gpx+xml"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(Intent.createChooser(send, tr("Dela GPX-rutt"))) }
+    }
+
     /** Stores destination configuration only. RTMP encoding and transport are NOT implemented yet. */
     private fun showLiveSettings() {
         val prefs = getSharedPreferences("live_settings", MODE_PRIVATE)
@@ -3844,6 +4580,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         sessionActive = false
         bufferSaveActive = false
         restartAfterFinalize = false
+        stopVoiceControl()
+        syncGoProRecording(start = false)
         cancelSegmentTimer()
         cancelParkingStopTimer()
         cancelIncidentCountdown()
@@ -4018,6 +4756,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         Toast.LENGTH_LONG).show()
                 }
             }
+            // Olyckslarm (v10.43): förbered SMS-notis vid incident.
+            maybePrepareEmergencyAlert()
         } else if (parkingGuardActive) {
             startParkingEventRecording()
         }
@@ -4028,6 +4768,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val time = java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date())
         lastParkingEventText = trf("Ryck registrerat kl. %s – segment låst 🔒", time)
         Toast.makeText(this, tr("🅿 Kraftigt ryck – spelar in och låser segmentet"), Toast.LENGTH_LONG).show()
+        maybePrepareEmergencyAlert()
         currentSegmentLocked = true
         startRecording(autoStarted = false, parkingEvent = true)
         // startSegment nollställer låset för nya segment; sätt det igen för detta.
@@ -4071,6 +4812,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         } catch (e: Exception) { statusText.text = tr("Video sparad; GPS-logg kunde inte sparas") }
     }
     override fun onDestroy() {
+        // Bakgrundsinspelning (v10.43): förstörs aktiviteten medan
+        // session/vakt pågår (inte användarens avslut) ska inspelning,
+        // segmenttimer, sensorer och GPS fortsätta – tjänsten håller
+        // processen vid liv. Bara UI-tickers städas.
+        if ((sessionActive || recording != null || parkingGuardActive) && !isFinishing) {
+            gpsStatusHandler.removeCallbacks(gpsStatusTicker)
+            focusHandler.removeCallbacks(focusTicker)
+            focusHandler.removeCallbacks(hideFocusRing)
+            super.onDestroy()
+            return
+        }
+        sessionRunning = false
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
         focusHandler.removeCallbacks(focusTicker)
         focusHandler.removeCallbacks(hideFocusRing)

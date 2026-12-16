@@ -1,0 +1,257 @@
+package com.speedcam.gps
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Bild-i-bild v10.43: layout, parning och tidsförskjutning. */
+class PipLogicTest {
+
+    private fun timing(id: String, startMs: Long, durationMs: Long) =
+        PipLogic.SegmentTiming(id, startMs, durationMs)
+
+    // ---------- Layout ----------
+
+    @Test
+    fun `liggande 1080p - ruta nere hoger, 28 procent bredd, 16-9`() {
+        val rect = PipLogic.layout(1920, 1080)!!
+        assertEquals(538, rect.width)
+        assertEquals(302, rect.height)
+        assertEquals(27, rect.marginPx)
+        assertEquals(1355, rect.left)
+        assertEquals(751, rect.top)
+        assertEquals(32, rect.cornerRadiusPx)
+        // Marginal mot höger- och nederkant, jämna mått för kodaren.
+        assertEquals(1920 - 27, rect.right)
+        assertEquals(1080 - 27, rect.bottom)
+        assertEquals(0, rect.width % 2)
+        assertEquals(0, rect.height % 2)
+    }
+
+    @Test
+    fun `uppe hoger - samma storlek, marginal mot ovankanten`() {
+        val rect = PipLogic.layout(1920, 1080, corner = PipLogic.PipCorner.TOP_RIGHT)!!
+        assertEquals(538, rect.width)
+        assertEquals(302, rect.height)
+        assertEquals(27, rect.top)
+        assertEquals(1920 - 27, rect.right)
+    }
+
+    @Test
+    fun `staende video - storre breddandel sa rutan syns`() {
+        val rect = PipLogic.layout(1080, 1920)!!
+        assertEquals(454, rect.width)
+        assertEquals(254, rect.height)
+        assertEquals(599, rect.left)
+        assertEquals(1639, rect.top)
+        assertTrue(rect.widthFractionOf(1080) > 0.40f)
+    }
+
+    @Test
+    fun `kvadratisk video - mellanandel`() {
+        val rect = PipLogic.layout(1080, 1080)!!
+        assertEquals(366, rect.width)
+        assertEquals(206, rect.height)
+        assertEquals(1080 - 27, rect.right)
+        assertEquals(1080 - 27, rect.bottom)
+    }
+
+    @Test
+    fun `staende frontvideo - hojdtaket styr, aspekten bevaras`() {
+        // Front 9:16 i liggande bakvideo: 28 % bredd skulle ge 956 px
+        // höjd, taket är 45 % av 1080 = 486.
+        val rect = PipLogic.layout(1920, 1080, frontAspectRatio = 9.0 / 16.0)!!
+        assertEquals(486, rect.height)
+        assertEquals(272, rect.width)
+        assertEquals(1080 - 27, rect.bottom)
+        assertEquals(1920 - 27, rect.right)
+    }
+
+    @Test
+    fun `explicit breddandel anvands och klampas`() {
+        val small = PipLogic.layout(1920, 1080, widthFraction = 0.20)!!
+        assertEquals(384, small.width)
+        assertEquals(216, small.height)
+        // Orimligt stor andel klampas och höjdtaket håller ändå.
+        val huge = PipLogic.layout(1920, 1080, widthFraction = 5.0)!!
+        assertTrue(huge.height <= 486)
+        assertTrue(huge.right <= 1920 - huge.marginPx)
+        assertTrue(huge.left >= huge.marginPx)
+    }
+
+    @Test
+    fun `ogiltig frontaspekt faller tillbaka till 16-9`() {
+        val expected = PipLogic.layout(1920, 1080)
+        assertEquals(expected, PipLogic.layout(1920, 1080, frontAspectRatio = 0.0))
+        assertEquals(expected, PipLogic.layout(1920, 1080, frontAspectRatio = -2.0))
+        assertEquals(expected, PipLogic.layout(1920, 1080, frontAspectRatio = Double.NaN))
+    }
+
+    @Test
+    fun `liten video far proportionell ruta, ogiltiga matt ger null`() {
+        val rect = PipLogic.layout(320, 180)!!
+        assertEquals(90, rect.width)
+        assertEquals(50, rect.height)
+        assertEquals(320 - rect.marginPx, rect.right)
+        assertEquals(180 - rect.marginPx, rect.bottom)
+        assertNull(PipLogic.layout(0, 1080))
+        assertNull(PipLogic.layout(1920, 0))
+        assertNull(PipLogic.layout(-1920, 1080))
+        assertNull(PipLogic.layout(4, 4))
+    }
+
+    @Test
+    fun `ankare for Media3 - nere hoger ger positiv x och negativ y`() {
+        val rect = PipLogic.layout(1920, 1080)!!
+        assertTrue(rect.centerAnchorX(1920) in 0.6f..0.8f)
+        assertTrue(rect.centerAnchorY(1080) in -0.8f..-0.6f)
+        val top = PipLogic.layout(1920, 1080, corner = PipLogic.PipCorner.TOP_RIGHT)!!
+        assertTrue(top.centerAnchorY(1080) > 0.6f)
+        assertEquals(0f, rect.centerAnchorX(0), 0f)
+    }
+
+    @Test
+    fun `hornradien over stiger aldrig halva korta sidan`() {
+        val rect = PipLogic.layout(1920, 1080, frontAspectRatio = 2.5, widthFraction = 0.9)!!
+        assertTrue(rect.cornerRadiusPx <= minOf(rect.width, rect.height) / 2)
+        assertTrue(rect.cornerRadiusPx > 0)
+    }
+
+    // ---------- Parning ----------
+
+    private val back = timing("back", startMs = 1_000_000L, durationMs = 60_000L)
+
+    @Test
+    fun `front som startade strax fore baken hor till segmentet`() {
+        // Vanliga fallet i appen: fronten startas först.
+        val front = timing("front", startMs = 999_700L, durationMs = 60_000L)
+        assertTrue(PipLogic.belongsTo(back, front))
+        assertEquals(59_700L, PipLogic.overlapMs(back, front))
+    }
+
+    @Test
+    fun `nasta segments frontfilm paras inte`() {
+        val next = timing("next", startMs = 1_060_000L, durationMs = 60_000L)
+        assertFalse(PipLogic.belongsTo(back, next))
+        assertEquals(0L, PipLogic.overlapMs(back, next))
+        // Börjar 55 s in i bakfilmen: bara 5 s överlapp av 60 s.
+        val late = timing("late", startMs = 1_055_000L, durationMs = 60_000L)
+        assertFalse(PipLogic.belongsTo(back, late))
+    }
+
+    @Test
+    fun `kort avbruten frontfilm inom bakfilmen paras anda`() {
+        val front = timing("front", startMs = 1_002_000L, durationMs = 5_000L)
+        assertTrue(PipLogic.belongsTo(back, front))
+    }
+
+    @Test
+    fun `for litet overlapp, okand langd och samma film paras aldrig`() {
+        val tiny = timing("tiny", startMs = 1_010_000L, durationMs = 800L)
+        assertFalse(PipLogic.belongsTo(back, tiny))
+        val unknown = timing("unknown", startMs = 1_000_000L, durationMs = 0L)
+        assertFalse(PipLogic.belongsTo(back, unknown))
+        assertFalse(PipLogic.belongsTo(back, back))
+        val unknownBack = timing("back2", startMs = 1_000_000L, durationMs = 0L)
+        assertFalse(PipLogic.belongsTo(unknownBack, timing("f", 1_000_000L, 60_000L)))
+    }
+
+    @Test
+    fun `basta front valjs pa storst overlapp`() {
+        val correct = timing("correct", startMs = 999_700L, durationMs = 60_000L)
+        val partial = timing("partial", startMs = 1_020_000L, durationMs = 60_000L)
+        val next = timing("next", startMs = 1_060_000L, durationMs = 60_000L)
+        val pairing = PipLogic.bestFrontFor(back, listOf(next, partial, correct))!!
+        assertEquals("correct", pairing.front.id)
+        assertEquals(59_700L, pairing.overlapMs)
+        assertEquals(-300L, pairing.offsetMs)
+        assertTrue(pairing.overlapFractionOfShorter > 0.99)
+    }
+
+    @Test
+    fun `lika overlapp - minst forskjutning vinner oavsett ordning`() {
+        val early = timing("early", startMs = 990_000L, durationMs = 70_000L)
+        val exact = timing("exact", startMs = 1_000_000L, durationMs = 60_000L)
+        assertEquals("exact", PipLogic.bestFrontFor(back, listOf(early, exact))!!.front.id)
+        assertEquals("exact", PipLogic.bestFrontFor(back, listOf(exact, early))!!.front.id)
+    }
+
+    @Test
+    fun `ingen kandidat hor till - null`() {
+        assertNull(PipLogic.bestFrontFor(back, emptyList()))
+        assertNull(
+            PipLogic.bestFrontFor(
+                back,
+                listOf(timing("next", 1_060_000L, 60_000L), timing("prev", 940_000L, 60_000L)),
+            )
+        )
+        // Bekvämlighetsvarianten med lösa start/längd.
+        val pairing = PipLogic.bestFrontFor(
+            1_000_000L, 60_000L, listOf(timing("f", 999_700L, 60_000L)))!!
+        assertEquals("f", pairing.front.id)
+    }
+
+    @Test
+    fun `overlapp - nuddar varandra ger noll`() {
+        assertEquals(0L, PipLogic.overlapMs(0L, 10_000L, 10_000L, 10_000L))
+        assertEquals(0L, PipLogic.overlapMs(0L, 0L, 0L, 10_000L))
+        assertEquals(10_000L, PipLogic.overlapMs(0L, 20_000L, 5_000L, 10_000L))
+    }
+
+    // ---------- Tidsförskjutning ----------
+
+    @Test
+    fun `offset - front fore baken ar negativ, efter ar positiv`() {
+        assertEquals(
+            -300L,
+            PipLogic.clampedFrontOffsetMs(back, timing("f", 999_700L, 60_000L)),
+        )
+        assertEquals(
+            2_000L,
+            PipLogic.clampedFrontOffsetMs(back, timing("f", 1_002_000L, 60_000L)),
+        )
+        assertEquals(
+            0L,
+            PipLogic.clampedFrontOffsetMs(back, timing("f", 1_000_000L, 60_000L)),
+        )
+    }
+
+    @Test
+    fun `offset klampas sa minst en millisekund overlapp aterstar`() {
+        assertEquals(
+            59_999L,
+            PipLogic.clampedFrontOffsetMs(back, timing("f", 1_120_000L, 60_000L)),
+        )
+        assertEquals(
+            -59_999L,
+            PipLogic.clampedFrontOffsetMs(back, timing("f", 880_000L, 60_000L)),
+        )
+        // Okänd längd: ingen gissad förskjutning.
+        assertEquals(
+            0L,
+            PipLogic.clampedFrontOffsetMs(back, timing("f", 1_120_000L, 0L)),
+        )
+    }
+
+    @Test
+    fun `tidsplan - front fore baken klipps, front efter far gap`() {
+        val early = PipLogic.timingPlan(back, timing("f", 999_700L, 60_000L))
+        assertEquals(-300L, early.offsetMs)
+        assertEquals(0L, early.frontGapMs)
+        assertEquals(300L, early.frontClipStartMs)
+        assertEquals(59_700L, early.visibleDurationMs)
+
+        val late = PipLogic.timingPlan(back, timing("f", 1_002_000L, 60_000L))
+        assertEquals(2_000L, late.offsetMs)
+        assertEquals(2_000L, late.frontGapMs)
+        assertEquals(0L, late.frontClipStartMs)
+        assertEquals(58_000L, late.visibleDurationMs)
+
+        val exact = PipLogic.timingPlan(back, timing("f", 1_000_000L, 60_000L))
+        assertEquals(0L, exact.frontGapMs)
+        assertEquals(0L, exact.frontClipStartMs)
+        assertEquals(60_000L, exact.visibleDurationMs)
+    }
+}

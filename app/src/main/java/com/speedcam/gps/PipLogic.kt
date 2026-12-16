@@ -1,0 +1,335 @@
+package com.speedcam.gps
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Bild-i-bild-logik (v10.43): frontkamerans film som liten ruta ovanpå
+ * bakkamerans film i samma exporterade video.
+ *
+ * Ren, testbar logik utan Android-importer – samma mönster som
+ * [DuplicateLogic] och övriga *Logic-filer. Tre delar:
+ * 1. [layout] – PiP-rutans rektangel (position, storlek, marginal,
+ *    hörnradie) för en given utdatastorlek, stående som liggande.
+ * 2. [bestFrontFor] – parning: vilken frontfilm hör till en bakfilm,
+ *    avgjort på överlappande tidsfönster (starttid + längd).
+ * 3. [timingPlan] / [clampedFrontOffsetMs] – tidsförskjutningen mellan
+ *    filmerna, översatt till gap/klippning för kompositionen.
+ *
+ * Bakgrund: bak- och frontsegment startas i samma takt och delar
+ * SegmentState i MainActivity, men fronten startar strax före baken
+ * (startFrontSegment anropas före bakinspelningens start) och kan
+ * avslutas sent vid segmentbyte. Starttiderna skiljer därför typiskt
+ * med några hundra millisekunder, ibland mer – parningen bygger på
+ * överlapp, inte på exakt samma starttid.
+ */
+object PipLogic {
+
+    /** Vilket hörn PiP-rutan sitter i. Höger sida i båda fallen. */
+    enum class PipCorner { BOTTOM_RIGHT, TOP_RIGHT }
+
+    /**
+     * PiP-rutans placering i utdatavideons pixelkoordinater
+     * (origo uppe till vänster, som Canvas/Media3-ytan).
+     * Bredd/höjd är jämna tal (videokodare kräver det i praktiken).
+     */
+    data class PipRect(
+        val left: Int,
+        val top: Int,
+        val width: Int,
+        val height: Int,
+        val cornerRadiusPx: Int,
+        val marginPx: Int,
+    ) {
+        val right: Int get() = left + width
+        val bottom: Int get() = top + height
+        val centerX: Float get() = left + width / 2f
+        val centerY: Float get() = top + height / 2f
+
+        /** Rutans storlek som andel av utdatavideon (0–1). */
+        fun widthFractionOf(outputWidth: Int): Float =
+            if (outputWidth > 0) width.toFloat() / outputWidth else 0f
+
+        fun heightFractionOf(outputHeight: Int): Float =
+            if (outputHeight > 0) height.toFloat() / outputHeight else 0f
+
+        /**
+         * Rutans mitt i Media3:s ankar-koordinater (-1..1, y uppåt),
+         * för StaticOverlaySettings.setBackgroundFrameAnchor med
+         * overlayFrameAnchor (0, 0). Till exempel nere/höger ger
+         * positiv x och negativ y.
+         */
+        fun centerAnchorX(outputWidth: Int): Float =
+            if (outputWidth > 0) (centerX / outputWidth) * 2f - 1f else 0f
+
+        fun centerAnchorY(outputHeight: Int): Float =
+            if (outputHeight > 0) 1f - (centerY / outputHeight) * 2f else 0f
+    }
+
+    /** Standardbredd liggande: ~28 % av videobredden. */
+    const val DEFAULT_WIDTH_FRACTION_LANDSCAPE = 0.28
+
+    /**
+     * Standardbredd stående: 28 % av en smal bredd blir en oanvändbart
+     * liten ruta (302 px på 1080×1920), så stående video får en större
+     * andel. Höjdtaket i [layout] hindrar ändå rutan från att ta över.
+     */
+    const val DEFAULT_WIDTH_FRACTION_PORTRAIT = 0.42
+
+    /** Standardbredd kvadratisk video, mellan de två ovan. */
+    const val DEFAULT_WIDTH_FRACTION_SQUARE = 0.34
+
+    /** Marginal mot videokanten, andel av videons korta sida. */
+    const val MARGIN_FRACTION_OF_SHORT_SIDE = 0.025
+
+    /** Hörnradie som andel av rutans bredd. */
+    const val CORNER_RADIUS_FRACTION_OF_WIDTH = 0.06
+
+    /** Rutans höjd får aldrig överstiga denna andel av videohöjden. */
+    const val MAX_HEIGHT_FRACTION = 0.45
+
+    /** Frontaspekt (bredd/höjd) när den är okänd: 16:9. */
+    const val DEFAULT_FRONT_ASPECT = 16.0 / 9.0
+
+    // Rimliga gränser för frontaspekten: 9:16 stående (0,5625) till
+    // ultrabred. Extremvärden utanför klampas i stället för att ge en
+    // trasig ruta.
+    private const val MIN_FRONT_ASPECT = 0.4
+    private const val MAX_FRONT_ASPECT = 2.5
+    private const val MIN_WIDTH_FRACTION = 0.05
+    private const val MAX_WIDTH_FRACTION = 0.9
+
+    /**
+     * Beräknar PiP-rektangeln för en utdatavideo på
+     * [outputWidth]×[outputHeight] pixlar.
+     *
+     * @param corner nere/höger (standard) eller uppe/höger.
+     * @param frontAspectRatio frontvideons bredd/höjd, t.ex. 16.0/9.0
+     *   liggande eller 9.0/16.0 stående. Null eller ogiltigt värde ger
+     *   16:9. Aspekten bevaras alltid – rutan förvrängs aldrig.
+     * @param widthFraction rutans bredd som andel av videobredden.
+     *   Null ger automatik: ~28 % liggande, större andel stående (se
+     *   [DEFAULT_WIDTH_FRACTION_PORTRAIT]). Explicit värde klampas
+     *   till 5–90 %.
+     * @return rektangeln, eller null om utdatamåtten är ogiltiga eller
+     *   så små att ingen ruta får plats inom marginalerna.
+     */
+    fun layout(
+        outputWidth: Int,
+        outputHeight: Int,
+        corner: PipCorner = PipCorner.BOTTOM_RIGHT,
+        frontAspectRatio: Double? = null,
+        widthFraction: Double? = null,
+    ): PipRect? {
+        if (outputWidth <= 0 || outputHeight <= 0) return null
+        val shortSide = min(outputWidth, outputHeight)
+        val margin = max(4, (shortSide * MARGIN_FRACTION_OF_SHORT_SIDE).roundToInt())
+            .coerceAtMost(shortSide / 4)
+        val maxWidth = outputWidth - margin * 2
+        val maxHeight = min(
+            outputHeight - margin * 2,
+            (outputHeight * MAX_HEIGHT_FRACTION).roundToInt(),
+        )
+        if (maxWidth < 2 || maxHeight < 2) return null
+
+        val aspect = (frontAspectRatio ?: DEFAULT_FRONT_ASPECT)
+            .takeIf { it.isFinite() && it > 0.0 }
+            ?.coerceIn(MIN_FRONT_ASPECT, MAX_FRONT_ASPECT)
+            ?: DEFAULT_FRONT_ASPECT
+        val fraction = (widthFraction ?: when {
+            outputWidth > outputHeight -> DEFAULT_WIDTH_FRACTION_LANDSCAPE
+            outputWidth < outputHeight -> DEFAULT_WIDTH_FRACTION_PORTRAIT
+            else -> DEFAULT_WIDTH_FRACTION_SQUARE
+        }).takeIf { it.isFinite() }
+            ?.coerceIn(MIN_WIDTH_FRACTION, MAX_WIDTH_FRACTION)
+            ?: DEFAULT_WIDTH_FRACTION_LANDSCAPE
+
+        var width = min((outputWidth * fraction).roundToInt(), maxWidth)
+        var height = (width / aspect).roundToInt()
+        if (height > maxHeight) {
+            // Stående frontvideo (eller liten videohöjd): höjdtaket
+            // styr, bredden krymper så aspekten bevaras.
+            height = maxHeight
+            width = min((height * aspect).roundToInt(), maxWidth)
+        }
+        // Jämna mått för videokodaren; avrunda nedåt så rutan aldrig
+        // växer förbi marginal/tak.
+        width = evenDown(width)
+        height = evenDown(height)
+        if (width < 2 || height < 2) return null
+
+        val left = outputWidth - margin - width
+        val top = when (corner) {
+            PipCorner.BOTTOM_RIGHT -> outputHeight - margin - height
+            PipCorner.TOP_RIGHT -> margin
+        }
+        val cornerRadius = (width * CORNER_RADIUS_FRACTION_OF_WIDTH).roundToInt()
+            .coerceIn(0, min(width, height) / 2)
+        return PipRect(
+            left = left,
+            top = top,
+            width = width,
+            height = height,
+            cornerRadiusPx = cornerRadius,
+            marginPx = margin,
+        )
+    }
+
+    private fun evenDown(value: Int): Int = if (value % 2 == 0) value else value - 1
+
+    /**
+     * Ett segments tidsfönster. [id] är anroparens nyckel, lämpligen
+     * filmens URI-sträng. [startMs] är väggklocka (samma klocka för
+     * bak och front, t.ex. System.currentTimeMillis vid segmentstart)
+     * och [durationMs] filmens längd. Okänd längd (≤ 0) kan aldrig
+     * paras – den måste hämtas (MediaStore DURATION eller
+     * MediaMetadataRetriever) innan parning.
+     */
+    data class SegmentTiming(
+        val id: String,
+        val startMs: Long,
+        val durationMs: Long,
+    ) {
+        val endMs: Long get() = startMs + durationMs
+        val hasKnownDuration: Boolean get() = durationMs > 0L
+    }
+
+    /** En vald parning: frontfilmen, överlappet och förskjutningen. */
+    data class PipPairing(
+        val front: SegmentTiming,
+        val overlapMs: Long,
+        /** Frontens start minus bakens start; se [clampedFrontOffsetMs]. */
+        val offsetMs: Long,
+        /** Överlapp som andel av den kortare filmen (0–1). */
+        val overlapFractionOfShorter: Double,
+    )
+
+    /**
+     * Minsta överlapp för att två filmer ska räknas som samma segment,
+     * utöver andelskravet i [belongsTo]. Hindrar att en frontfilm som
+     * bara råkar nudda bakfilmens slut (nästa segment) paras.
+     */
+    const val MIN_OVERLAP_MS = 1_000L
+
+    /**
+     * Minsta överlapp som andel av den kortare filmen. Andel av den
+     * kortare (inte av bakfilmen) så att en avbruten/kort frontfilm
+     * som ligger helt inom bakfilmen ändå paras, medan nästa segments
+     * frontfilm – som bara överlappar bakens sista sekunder – inte gör det.
+     */
+    const val MIN_OVERLAP_FRACTION_OF_SHORTER = 0.5
+
+    /** Överlapp i millisekunder mellan två tidsfönster; 0 om de inte möts. */
+    fun overlapMs(
+        firstStartMs: Long,
+        firstDurationMs: Long,
+        secondStartMs: Long,
+        secondDurationMs: Long,
+    ): Long {
+        if (firstDurationMs <= 0L || secondDurationMs <= 0L) return 0L
+        val start = max(firstStartMs, secondStartMs)
+        val end = min(firstStartMs + firstDurationMs, secondStartMs + secondDurationMs)
+        return max(0L, end - start)
+    }
+
+    fun overlapMs(first: SegmentTiming, second: SegmentTiming): Long =
+        overlapMs(first.startMs, first.durationMs, second.startMs, second.durationMs)
+
+    /**
+     * Hör [front] till [back]? Kräver kända längder, överlapp på
+     * minst [MIN_OVERLAP_MS] och minst
+     * [MIN_OVERLAP_FRACTION_OF_SHORTER] av den kortare filmen.
+     * Samma id (samma film) hör aldrig till sig själv.
+     */
+    fun belongsTo(back: SegmentTiming, front: SegmentTiming): Boolean {
+        if (back.id == front.id) return false
+        if (!back.hasKnownDuration || !front.hasKnownDuration) return false
+        val overlap = overlapMs(back, front)
+        if (overlap < MIN_OVERLAP_MS) return false
+        val shorter = min(back.durationMs, front.durationMs)
+        return overlap.toDouble() / shorter >= MIN_OVERLAP_FRACTION_OF_SHORTER
+    }
+
+    /**
+     * Väljer den frontfilm bland [candidates] som hör till [back], eller
+     * null om ingen gör det. Störst överlapp vinner; vid lika överlapp
+     * den med minst tidsförskjutning, sedan tidigast start, sedan id –
+     * deterministiskt oavsett kandidatlistans ordning.
+     */
+    fun bestFrontFor(back: SegmentTiming, candidates: List<SegmentTiming>): PipPairing? {
+        return candidates
+            .filter { belongsTo(back, it) }
+            .map { front ->
+                val overlap = overlapMs(back, front)
+                PipPairing(
+                    front = front,
+                    overlapMs = overlap,
+                    offsetMs = clampedFrontOffsetMs(back, front),
+                    overlapFractionOfShorter =
+                        overlap.toDouble() / min(back.durationMs, front.durationMs),
+                )
+            }
+            .sortedWith(
+                compareByDescending<PipPairing> { it.overlapMs }
+                    .thenBy { abs(it.offsetMs) }
+                    .thenBy { it.front.startMs }
+                    .thenBy { it.front.id }
+            )
+            .firstOrNull()
+    }
+
+    /** Bekvämlighetsvariant när baksegmentet ännu inte är en [SegmentTiming]. */
+    fun bestFrontFor(
+        backStartMs: Long,
+        backDurationMs: Long,
+        candidates: List<SegmentTiming>,
+    ): PipPairing? = bestFrontFor(SegmentTiming("", backStartMs, backDurationMs), candidates)
+
+    /**
+     * Frontfilmens förskjutning relativt bakfilmen i millisekunder:
+     * positiv = fronten startade efter baken (PiP-rutan ska dyka upp
+     * [offset] ms in i filmen), negativ = fronten startade före baken
+     * (vanliga fallet i appen – fronten startas först, så dess första
+     * |offset| ms ska klippas bort).
+     *
+     * Klampad så att minst 1 ms överlapp återstår inom båda filmerna:
+     * offset ∈ [-(frontlängd-1), baklängd-1]. Okänd längd ger 0
+     * (ingen förskjutning hellre än en gissad).
+     */
+    fun clampedFrontOffsetMs(back: SegmentTiming, front: SegmentTiming): Long {
+        if (!back.hasKnownDuration || !front.hasKnownDuration) return 0L
+        return (front.startMs - back.startMs)
+            .coerceIn(-(front.durationMs - 1L), back.durationMs - 1L)
+    }
+
+    /**
+     * Hur frontfilmen ska läggas på kompositionens tidslinje så att den
+     * är synkron med bakfilmen:
+     * - [frontGapMs] > 0: vänta så länge innan fronten visas
+     *   (EditedMediaItemSequence.Builder.addGap).
+     * - [frontClipStartMs] > 0: klipp bort så mycket av frontens början
+     *   (MediaItem.ClippingConfiguration.setStartPositionMs).
+     * Exakt en av dem är > 0, eller båda 0 vid samtidig start.
+     * [visibleDurationMs] är hur länge PiP-rutan faktiskt syns
+     * (= överlappet); efter det ska frontsekvensen ta slut, inte
+     * förlänga utdatavideon.
+     */
+    data class PipTimingPlan(
+        val offsetMs: Long,
+        val frontGapMs: Long,
+        val frontClipStartMs: Long,
+        val visibleDurationMs: Long,
+    )
+
+    fun timingPlan(back: SegmentTiming, front: SegmentTiming): PipTimingPlan {
+        val offset = clampedFrontOffsetMs(back, front)
+        return PipTimingPlan(
+            offsetMs = offset,
+            frontGapMs = max(0L, offset),
+            frontClipStartMs = max(0L, -offset),
+            visibleDurationMs = overlapMs(back, front),
+        )
+    }
+}

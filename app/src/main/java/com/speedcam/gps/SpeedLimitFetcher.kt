@@ -26,6 +26,10 @@ class SpeedLimitFetcher(private val onLimit: (limitKmh: Int?, fetchedElapsedMs: 
     private var hasFetched = false
     @Volatile private var requestGeneration = 0
     @Volatile private var shutdown = false
+    // Backoff vid Overpass-fel (v10.43): 20→40→80→120 s i stället
+    // för att hamra var 20:e sekund när tjänsten ligger nere.
+    @Volatile private var consecutiveFailures = 0
+    @Volatile private var lastFailureElapsedMs = 0L
 
     fun update(latitude: Double, longitude: Double) {
         if (shutdown || !latitude.isFinite() || !longitude.isFinite()) return
@@ -42,6 +46,8 @@ class SpeedLimitFetcher(private val onLimit: (limitKmh: Int?, fetchedElapsedMs: 
             refreshMoveMeters = 40.0,
         )
         if (!shouldFetch) return
+        if (!RoadFetchRetryLogic.shouldRetryNow(
+                consecutiveFailures, lastFailureElapsedMs, now)) return
         hasFetched = true
         lastFetchElapsedMs = now
         lastFetchLat = latitude
@@ -101,8 +107,12 @@ class SpeedLimitFetcher(private val onLimit: (limitKmh: Int?, fetchedElapsedMs: 
         // Vid nätverksfel behålls förra gränsen tills den blir för gammal
         // (ålderskontrollen i UI:t markerar den då som okänd).
         if (answered) {
+            consecutiveFailures = 0
             val fetchedAt = SystemClock.elapsedRealtime()
             main.post { if (!shutdown && generation == requestGeneration) onLimit(limit, fetchedAt) }
+        } else {
+            consecutiveFailures++
+            lastFailureElapsedMs = SystemClock.elapsedRealtime()
         }
     }
 

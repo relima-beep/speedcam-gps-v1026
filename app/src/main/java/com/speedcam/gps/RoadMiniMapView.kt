@@ -38,6 +38,9 @@ class RoadMiniMapView(context: Context) : View(context) {
     @Volatile private var roads: List<Road> = emptyList()
     private var fetchedFor: Point? = null
     private var lastAttemptAt = 0L
+    // Backoff vid Overpass-fel (v10.43), se RoadFetchRetryLogic.
+    private var consecutiveFailures = 0
+    private var lastFailureAt = 0L
     @Volatile private var requestGeneration = 0
     private var bearingDegrees = 0f
     @Volatile private var mapStatus = LanguageStore.tr(context, "Hämtar vägar…")
@@ -62,7 +65,8 @@ class RoadMiniMapView(context: Context) : View(context) {
             distanceFromFetched > 350.0 && now - lastAttemptAt >= 15_000L -> true
             else -> false
         }
-        if (shouldFetch) {
+        if (shouldFetch && RoadFetchRetryLogic.shouldRetryNow(
+                consecutiveFailures, lastFailureAt, now, baseMs = 30_000L)) {
             lastAttemptAt = now
             val generation = ++requestGeneration
             loadRoads(next, generation)
@@ -128,11 +132,20 @@ class RoadMiniMapView(context: Context) : View(context) {
             main.post {
                 if (generation != requestGeneration) return@post
                 if (result != null && result.isNotEmpty()) {
+                    consecutiveFailures = 0
                     roads = result
                     fetchedFor = point
                     mapStatus = "© OpenStreetMap"
-                } else if (roads.isEmpty()) {
-                    mapStatus = if (result == null) LanguageStore.tr(context, "Vägar kunde inte hämtas") else LanguageStore.tr(context, "Inga vägar hittades")
+                } else {
+                    if (result == null) {
+                        consecutiveFailures++
+                        lastFailureAt = System.currentTimeMillis()
+                    }
+                    if (roads.isEmpty()) {
+                        mapStatus = if (result == null)
+                            LanguageStore.tr(context, "Vägar kunde inte hämtas – försöker igen")
+                        else LanguageStore.tr(context, "Inga vägar hittades")
+                    }
                 }
                 // On failure with existing roads, keep showing the last good map.
                 invalidate()
