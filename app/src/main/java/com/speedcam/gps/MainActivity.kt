@@ -82,12 +82,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var onboardingStep = OnboardingLogic.STEP_LANGUAGE
     private var onboardingDialog: AlertDialog? = null
     private var onboardingProfileName = ""
-    private var onboardingLanguageChanged = false
+    // Guidens val är staged (v10.38): språk/profil/inställningar
+    // tillämpas först vid Klart, så Hoppa över verkligen avbryter.
+    private var onboardingStagedLanguage: AppLanguage = AppLanguage.SYSTEM
+    private var onboardingSettingsProfileName: String? = null
 
     override fun attachBaseContext(newBase: Context) {
         val language = LanguageStore.effective(newBase)
         val locale = Locale.forLanguageTag(language.code)
-        Locale.setDefault(locale)
+        // Ingen Locale.setDefault (v10.38): processens default-locale
+        // ska förbli telefonens, annars löses "Systemstandard" mot
+        // förra explicita språkvalet i stället för systemspråket.
+        // Datum/siffror följer därmed telefonens locale, som avsett.
         val config = Configuration(newBase.resources.configuration)
         config.setLocale(locale)
         config.setLayoutDirection(locale)
@@ -220,6 +226,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val bufferOwned: Boolean = false,
         /** Session segmentet tillhör; sent avslutade filer känner igen sin session (v10.34). */
         val sessionId: Int = 0,
+        /** Buffertfönstret sessionen startade med (v10.38), följer segmentet. */
+        val bufferWindowMs: Long = 0L,
     ) {
         val hudSamples = mutableListOf<SpeedCamHudSample>()
         val locationSamples = mutableListOf<String>()
@@ -245,7 +253,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         /** Segmentets sluttid – exportkopian ärver den, inte exportens sluttid. */
         val segmentCreatedAtMs: Long,
     ) {
-        val pending get() = BufferLogic.PendingBufferSegment(sourceUri.toString(), segmentCreatedAtMs)
+        val pending get() = BufferLogic.PendingBufferSegment(
+            sourceUri.toString(), segmentCreatedAtMs, state.bufferWindowMs)
     }
     private val deferredBufferExports = mutableListOf<DeferredBufferExport>()
 
@@ -386,10 +395,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
         // Nyinstallation eller uppgradering? Befintliga data (Oleg)
         // ska aldrig tvingas genom startguiden (v10.37).
-        val hasExistingData = videoPrefs().all.isNotEmpty() ||
-            getSharedPreferences("speedcam_camera", MODE_PRIVATE).all.isNotEmpty() ||
-            getSharedPreferences("segment_index", MODE_PRIVATE).all.isNotEmpty() ||
-            getSharedPreferences("pro_entitlement", MODE_PRIVATE).all.isNotEmpty()
+        // Billing-cachen (pro_entitlement) räknas inte (v10.38): den
+        // skrivs vid varje start, så en avbruten första guide skulle
+        // annars räknas som uppgradering och guiden försvinna för alltid.
+        val hasExistingData = OnboardingLogic.hasExistingData(
+            hasVideoSettings = videoPrefs().all.isNotEmpty(),
+            hasCameraSettings =
+                getSharedPreferences("speedcam_camera", MODE_PRIVATE).all.isNotEmpty(),
+            hasSegmentIndex =
+                getSharedPreferences("segment_index", MODE_PRIVATE).all.isNotEmpty(),
+        )
         pendingOnboarding = OnboardingLogic.shouldShow(
             LanguageStore.onboardingDone(this), hasExistingData)
         if (hasExistingData && !LanguageStore.onboardingDone(this)) {
@@ -487,7 +502,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             letterSpacing = 0.08f; setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         root.addView(frameText, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(18); topMargin = dp(62)
+            marginStart = dp(18); topMargin = dp(62)
         })
         stickerText = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 22f; setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -558,7 +573,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             contentDescription = tr("Hastighetsgräns")
         }
         root.addView(speedLimitText, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.TOP or Gravity.START).apply {
-            topMargin = dp(100); leftMargin = dp(16)
+            topMargin = dp(100); marginStart = dp(16)
         })
 
         // Fartkamerabanner under hastighetsskylten, visas bara vid varning.
@@ -582,7 +597,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         pipFrame.addView(selfiePreview, FrameLayout.LayoutParams(-1, -1))
         pipFrame.visibility = View.GONE
         root.addView(pipFrame, FrameLayout.LayoutParams(dp(104), dp(142), Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(103); rightMargin = dp(16)
+            topMargin = dp(103); marginEnd = dp(16)
         })
 
         cameraModeButton = Button(this).apply {
@@ -655,11 +670,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         miniMap = RoadMiniMapView(this)
         gForceView = GForceOverlayView(this)
+        // marginStart/marginEnd (v10.38) så marginalen följer sidan
+        // även i RTL (arabiska) i stället för att hamna mot fel kant.
         root.addView(miniMap, FrameLayout.LayoutParams(dp(118), dp(118), Gravity.BOTTOM or Gravity.START).apply {
-            leftMargin = dp(14); bottomMargin = dp(205)
+            marginStart = dp(14); bottomMargin = dp(205)
         })
         root.addView(gForceView, FrameLayout.LayoutParams(dp(80), dp(80), Gravity.BOTTOM or Gravity.END).apply {
-            rightMargin = dp(18); bottomMargin = dp(224)
+            marginEnd = dp(18); bottomMargin = dp(224)
         })
 
         blackScreenOverlay = View(this).apply {
@@ -825,7 +842,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         updateProfileLabel()
         updateHud()
         setRecordingUi(recording != null)
-        refreshGuardService()
+        // Vaktsynk (v10.38): har nya profilen parkeringsläge av ska en
+        // armerad vakt stängas av, annars förblir sensorn armerad och
+        // blockerar autostart trots att profilen säger av.
+        val parkingMode = videoPrefs().getBoolean(
+            SettingsLogic.KEY_PARKING_MODE, SettingsLogic.DEFAULT_PARKING_MODE)
+        if (ChangeGuardLogic.guardActionAfterProfileApply(
+                parkingMode, parkingGuardActive,
+                recording != null || sessionActive,
+            ) == ChangeGuardLogic.GuardAction.STOP_GUARD
+        ) {
+            stopParkingGuard()
+        } else {
+            refreshGuardService()
+        }
         if (recording == null && !sessionActive) bindCamera()
     }
 
@@ -844,13 +874,42 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         saveProfiles(updated, activeId)
     }
 
-    private fun switchToProfile(targetId: String) {
-        if (recording != null || sessionActive) {
-            Toast.makeText(
-                this, tr("Stoppa inspelningen innan du byter profil"), Toast.LENGTH_LONG,
-            ).show()
-            return
+    /** Tillstånd för ChangeGuardLogic: får språk/profil/guide bytas nu? (v10.38) */
+    private fun changeGuardState() = ChangeGuardLogic.State(
+        recording = recording != null,
+        sessionActive = sessionActive,
+        frontFinalizing = frontRecording != null,
+        extraFinalizing = extraCaptures.any { it.recording != null },
+        parkingGuardActive = parkingGuardActive,
+        pendingExports = pendingExports,
+    )
+
+    /** Visar varför ett byte blockeras; sant om det är blockerat. */
+    private fun toastIfBlocked(
+        block: ChangeGuardLogic.Block,
+        recordingMessage: String,
+    ): Boolean {
+        if (block == ChangeGuardLogic.Block.NONE) return false
+        val message = when (block) {
+            ChangeGuardLogic.Block.RECORDING -> recordingMessage
+            ChangeGuardLogic.Block.FINALIZING ->
+                tr("Vänta tills inspelningen avslutats helt först")
+            ChangeGuardLogic.Block.PARKING_GUARD ->
+                tr("Stäng av parkeringsvakten först")
+            ChangeGuardLogic.Block.EXPORTING ->
+                tr("Vänta tills videoexporten är klar först")
+            ChangeGuardLogic.Block.NONE -> return false
         }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        return true
+    }
+
+    private fun switchToProfile(targetId: String) {
+        if (toastIfBlocked(
+                ChangeGuardLogic.profileSwitchBlock(changeGuardState()),
+                tr("Stoppa inspelningen innan du byter profil"),
+            )
+        ) return
         val (profiles, activeId) = loadProfiles()
         if (targetId == activeId) return
         val (updated, settings) = ProfileLogic.switchProfile(
@@ -863,23 +922,36 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun showLanguageSettings() {
-        if (recording != null || sessionActive) {
-            Toast.makeText(
-                this, tr("Stoppa inspelningen innan du byter profil"), Toast.LENGTH_LONG,
-            ).show()
-            return
-        }
+        // Språkbyte återskapar aktiviteten: blockeras även av aktiv
+        // parkeringsvakt, pågående export och front-/extralinsavslut,
+        // annars försvinner vakt/exportskydd tyst (v10.38).
+        if (toastIfBlocked(
+                ChangeGuardLogic.languageSwitchBlock(changeGuardState()),
+                tr("Stoppa inspelningen först"),
+            )
+        ) return
         val languages = AppLanguage.entries
         val labels = languages.map { language ->
             if (language == AppLanguage.SYSTEM) {
+                // Systemets språk, aldrig Locale.getDefault() (v10.38).
                 tr("Systemstandard") + " (" +
-                    L10n.resolve(language, Locale.getDefault().language).nativeName + ")"
+                    LanguageStore.systemDefaultLanguage().nativeName + ")"
             } else language.nativeName
         }.toTypedArray()
         val selected = languages.indexOf(LanguageStore.choice(this)).coerceAtLeast(0)
         AlertDialog.Builder(this)
             .setTitle(tr("Välj språk"))
             .setSingleChoiceItems(labels, selected) { dialog, index ->
+                // Omkontroll (v10.38): autostart/vakt/export kan ha
+                // börjat medan dialogen var öppen.
+                if (toastIfBlocked(
+                        ChangeGuardLogic.languageSwitchBlock(changeGuardState()),
+                        tr("Stoppa inspelningen först"),
+                    )
+                ) {
+                    dialog.dismiss()
+                    return@setSingleChoiceItems
+                }
                 LanguageStore.setChoice(this, languages[index])
                 appLanguage = LanguageStore.effective(this)
                 Toast.makeText(this, tr("Språk sparat"), Toast.LENGTH_SHORT).show()
@@ -932,7 +1004,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 contentDescription = tr("Ta bort profil")
                 setOnClickListener {
                     dialog?.dismiss()
-                    deleteProfile(profile)
+                    confirmDeleteProfile(profile)
                 }
             })
             layout.addView(row)
@@ -1019,6 +1091,35 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .show()
     }
 
+    /** Bekräftelse före radering (v10.38): feltryck ska inte radera en profil. */
+    private fun confirmDeleteProfile(profile: UserProfile) {
+        val (profiles, activeId) = loadProfiles()
+        if (profiles.size <= 1) {
+            Toast.makeText(
+                this, tr("Minst en profil måste finnas"), Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (toastIfBlocked(
+                ChangeGuardLogic.deleteProfileBlock(
+                    profile.id == activeId, changeGuardState()),
+                tr("Stoppa inspelningen innan du byter profil"),
+            )
+        ) return
+        val message = if (profile.id == activeId) {
+            val next = profiles.first { it.id != profile.id }
+            trf("Profilen tas bort och %s blir aktiv profil.", next.name)
+        } else {
+            tr("Profilen och dess inställningar tas bort.")
+        }
+        AlertDialog.Builder(this)
+            .setTitle(trf("Ta bort profilen %s?", profile.name))
+            .setMessage(message)
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Ta bort")) { _, _ -> deleteProfile(profile) }
+            .show()
+    }
+
     private fun deleteProfile(profile: UserProfile) {
         val (profiles, activeId) = loadProfiles()
         if (profiles.size <= 1) {
@@ -1027,12 +1128,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             ).show()
             return
         }
-        if (profile.id == activeId && (recording != null || sessionActive)) {
-            Toast.makeText(
-                this, tr("Stoppa inspelningen innan du byter profil"), Toast.LENGTH_LONG,
-            ).show()
-            return
-        }
+        if (toastIfBlocked(
+                ChangeGuardLogic.deleteProfileBlock(
+                    profile.id == activeId, changeGuardState()),
+                tr("Stoppa inspelningen innan du byter profil"),
+            )
+        ) return
         val remaining = profiles.filter { it.id != profile.id }
         if (profile.id == activeId) {
             val next = remaining.first()
@@ -1055,56 +1156,110 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var obSpeedWarning = true
 
     private fun startOnboarding() {
+        // Guiden kan byta språk och profil och återskapar aktiviteten
+        // vid språkbyte: blockeras som språkbyte (v10.38), annars kan
+        // en inspelning stoppas mitt i eller vakten försvinna tyst.
+        if (toastIfBlocked(
+                ChangeGuardLogic.onboardingBlock(changeGuardState()),
+                tr("Stoppa inspelningen först"),
+            )
+        ) return
         onboardingStep = OnboardingLogic.STEP_LANGUAGE
         onboardingProfileName = activeProfile().name
-        onboardingLanguageChanged = false
+        onboardingStagedLanguage = LanguageStore.choice(this)
+        onboardingSettingsProfileName = onboardingProfileName
         initOnboardingSettingsFromPrefs()
         showOnboardingStep()
     }
 
-    private fun initOnboardingSettingsFromPrefs() {
+    private fun onboardingSettingsFromPrefs(): OnboardingLogic.Settings {
         val prefs = videoPrefs()
-        obLensMode = rawLensMode().ordinal
-        obQuality = RecordingQualityLevel.fromPref(prefs.getInt("quality_level", 1)).ordinal
-        obBufferOn = prefs.getBoolean("buffer_mode", true)
-        obBufferMinutes = bufferMinutesPref()
-        obAutostart = prefs.getBoolean(
-            SettingsLogic.KEY_AUTOSTART_DRIVE, SettingsLogic.DEFAULT_AUTOSTART_DRIVE)
-        obCameraWarning = prefs.getBoolean(
-            SettingsLogic.KEY_CAMERA_WARNING, SettingsLogic.DEFAULT_CAMERA_WARNING)
-        obSpeedWarning = prefs.getBoolean(
-            SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING)
+        return OnboardingLogic.Settings(
+            lensMode = rawLensMode().ordinal,
+            quality = RecordingQualityLevel.fromPref(
+                prefs.getInt("quality_level", 1)).ordinal,
+            bufferOn = prefs.getBoolean("buffer_mode", true),
+            bufferMinutes = bufferMinutesPref(),
+            autostartDrive = prefs.getBoolean(
+                SettingsLogic.KEY_AUTOSTART_DRIVE, SettingsLogic.DEFAULT_AUTOSTART_DRIVE),
+            cameraWarning = prefs.getBoolean(
+                SettingsLogic.KEY_CAMERA_WARNING, SettingsLogic.DEFAULT_CAMERA_WARNING),
+            speedWarning = prefs.getBoolean(
+                SettingsLogic.KEY_SPEED_WARNING, SettingsLogic.DEFAULT_SPEED_WARNING),
+        )
+    }
+
+    private fun applyOnboardingSettings(settings: OnboardingLogic.Settings) {
+        obLensMode = settings.lensMode
+        obQuality = settings.quality
+        obBufferOn = settings.bufferOn
+        obBufferMinutes = settings.bufferMinutes
+        obAutostart = settings.autostartDrive
+        obCameraWarning = settings.cameraWarning
+        obSpeedWarning = settings.speedWarning
+    }
+
+    private fun initOnboardingSettingsFromPrefs() {
+        applyOnboardingSettings(onboardingSettingsFromPrefs())
+    }
+
+    /**
+     * Steg 3:s förval för det staged profilvalet (v10.38): befintlig
+     * annan profil ger sina sparade inställningar som förval utan att
+     * profilen tillämpas – det sker först vid Klart. Oförändrat namn
+     * behåller användarens steg-3-ändringar vid Tillbaka/Nästa.
+     */
+    private fun initOnboardingSettingsForStagedProfile() {
+        if (onboardingSettingsProfileName == onboardingProfileName) return
+        onboardingSettingsProfileName = onboardingProfileName
+        val (profiles, activeId) = loadProfiles()
+        val existing = profiles.firstOrNull {
+            it.name.equals(onboardingProfileName, ignoreCase = true)
+        }
+        if (existing != null && existing.id != activeId) {
+            applyOnboardingSettings(
+                OnboardingLogic.settingsFromProfile(
+                    existing.settings, onboardingSettingsFromPrefs()))
+        } else {
+            initOnboardingSettingsFromPrefs()
+        }
     }
 
     private fun showOnboardingStep() {
         onboardingDialog?.dismiss()
+        // Guiden visas på det staged språkvalet (v10.38) så användaren
+        // ser språket direkt, men valet sparas först vid Klart.
+        val obLanguage = L10n.resolve(
+            onboardingStagedLanguage, LanguageStore.systemLanguageCode())
+        fun obTr(source: String): String = L10n.translate(obLanguage, source)
+        fun obTrf(template: String, vararg args: Any?): String =
+            L10n.format(obLanguage, template, *args)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(4))
         }
         val title = when (onboardingStep) {
             OnboardingLogic.STEP_LANGUAGE ->
-                tr("Välkommen till SpeedCam GPS") + "\n" + tr("Steg 1: Språk")
-            OnboardingLogic.STEP_PROFILE -> tr("Steg 2: Profil")
-            OnboardingLogic.STEP_SETTINGS -> tr("Steg 3: Inställningar")
-            else -> tr("Steg 4: Klart")
+                obTr("Välkommen till SpeedCam GPS") + "\n" + obTr("Steg 1: Språk")
+            OnboardingLogic.STEP_PROFILE -> obTr("Steg 2: Profil")
+            OnboardingLogic.STEP_SETTINGS -> obTr("Steg 3: Inställningar")
+            else -> obTr("Steg 4: Klart")
         }
         when (onboardingStep) {
             OnboardingLogic.STEP_LANGUAGE -> {
-                val choice = LanguageStore.choice(this)
                 AppLanguage.entries.forEach { language ->
                     val label = if (language == AppLanguage.SYSTEM) {
-                        tr("Systemstandard") + " (" +
-                            L10n.resolve(language, Locale.getDefault().language).nativeName + ")"
+                        obTr("Systemstandard") + " (" +
+                            LanguageStore.systemDefaultLanguage().nativeName + ")"
                     } else language.nativeName
                     layout.addView(android.widget.RadioButton(this).apply {
                         text = label
-                        isChecked = language == choice
+                        isChecked = language == onboardingStagedLanguage
                         textSize = 16f
                         setOnClickListener {
-                            LanguageStore.setChoice(this@MainActivity, language)
-                            appLanguage = LanguageStore.effective(this@MainActivity)
-                            onboardingLanguageChanged = true
+                            // Staged (v10.38): sparas först vid Klart,
+                            // Hoppa över lämnar språket orört.
+                            onboardingStagedLanguage = language
                             showOnboardingStep()
                         }
                     })
@@ -1112,13 +1267,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
             OnboardingLogic.STEP_PROFILE -> {
                 layout.addView(TextView(this).apply {
-                    text = tr("Profilen sparar dina inställningar. Du kan byta profil när som helst i inställningarna.")
+                    text = obTr("Profilen sparar dina inställningar. Du kan byta profil när som helst i inställningarna.")
                     textSize = 14f
                     setPadding(0, 0, 0, dp(10))
                 })
                 layout.addView(EditText(this).apply {
                     id = android.R.id.edit
-                    hint = tr("Profilnamn")
+                    hint = obTr("Profilnamn")
                     setSingleLine(true)
                     setText(onboardingProfileName)
                     setSelection(onboardingProfileName.length)
@@ -1139,67 +1294,67 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
                 val lensSpinner = spinner(
                     arrayOf(
-                        tr("Vald lins"),
+                        obTr("Vald lins"),
                         ProLogic.lockLabel(
-                            tr("Alla linser samtidigt (egna filer)"),
+                            obTr("Alla linser samtidigt (egna filer)"),
                             ProLogic.lensModeLocked(LensMode.ALL, pro)),
-                        tr("Auto: bästa linsen"),
+                        obTr("Auto: bästa linsen"),
                     ), obLensMode)
                 lensSpinner.id = 1001
                 val qualitySpinner = spinner(
                     arrayOf(
-                        tr("Standard (enligt videokvalitet)"),
-                        tr("Hög (1080p)"),
+                        obTr("Standard (enligt videokvalitet)"),
+                        obTr("Hög (1080p)"),
                         ProLogic.lockLabel(
-                            tr("Max (4K om telefonen klarar)"),
+                            obTr("Max (4K om telefonen klarar)"),
                             ProLogic.qualityLocked(RecordingQualityLevel.MAX, pro)),
                     ), obQuality)
                 qualitySpinner.id = 1002
                 val bufferSpinner = spinner(
                     arrayOf(
-                        tr("Buffert 2 minuter"),
+                        obTr("Buffert 2 minuter"),
                         ProLogic.lockLabel(
-                            tr("Buffert 5 minuter"),
+                            obTr("Buffert 5 minuter"),
                             ProLogic.bufferChoiceLocked(ProLogic.PRO_BUFFER_MINUTES, pro)),
                     ),
                     ProLogic.BUFFER_MINUTE_CHOICES.indexOf(obBufferMinutes).coerceAtLeast(0))
                 bufferSpinner.id = 1003
-                layout.addView(label(tr("Kameraläge")))
+                layout.addView(label(obTr("Kameraläge")))
                 layout.addView(lensSpinner)
-                layout.addView(label(tr("Kvalitet")))
+                layout.addView(label(obTr("Kvalitet")))
                 layout.addView(qualitySpinner)
                 layout.addView(android.widget.CheckBox(this).apply {
                     id = 1004
-                    text = tr("Buffert på")
+                    text = obTr("Buffert på")
                     isChecked = obBufferOn
                     textSize = 16f
                 })
-                layout.addView(label(tr("Buffertlängd")))
+                layout.addView(label(obTr("Buffertlängd")))
                 layout.addView(bufferSpinner)
                 layout.addView(android.widget.CheckBox(this).apply {
                     id = 1005
-                    text = tr("Autostart vid körning")
+                    text = obTr("Autostart vid körning")
                     isChecked = obAutostart
                     textSize = 16f
                 })
                 layout.addView(android.widget.CheckBox(this).apply {
                     id = 1006
-                    text = tr("Fartkameravarningar")
+                    text = obTr("Fartkameravarningar")
                     isChecked = obCameraWarning
                     textSize = 16f
                 })
                 layout.addView(android.widget.CheckBox(this).apply {
                     id = 1007
-                    text = tr("Hastighetsvarning")
+                    text = obTr("Hastighetsvarning")
                     isChecked = obSpeedWarning
                     textSize = 16f
                 })
             }
             else -> {
                 layout.addView(TextView(this).apply {
-                    text = tr("Allt klart! Appen är redo att användas.") + "\n\n" +
-                        trf("Profil: %s", onboardingProfileName) + "\n" +
-                        tr("Språk") + ": " + appLanguage.nativeName
+                    text = obTr("Allt klart! Appen är redo att användas.") + "\n\n" +
+                        obTrf("Profil: %s", onboardingProfileName) + "\n" +
+                        obTr("Språk") + ": " + obLanguage.nativeName
                     textSize = 15f
                 })
             }
@@ -1210,23 +1365,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             .setView(scroll)
             .setCancelable(false)
         if (onboardingStep > OnboardingLogic.STEP_LANGUAGE) {
-            builder.setNeutralButton(tr("Tillbaka")) { _, _ ->
+            builder.setNeutralButton(obTr("Tillbaka")) { _, _ ->
                 captureOnboardingStep(layout)
                 onboardingStep = OnboardingLogic.previousStep(onboardingStep)
                 showOnboardingStep()
             }
         }
-        builder.setNegativeButton(tr("Hoppa över")) { _, _ -> finishOnboarding(save = false) }
+        builder.setNegativeButton(obTr("Hoppa över")) { _, _ -> finishOnboarding(save = false) }
         builder.setPositiveButton(
-            if (OnboardingLogic.isLastStep(onboardingStep)) tr("Klart") else tr("Nästa")
+            if (OnboardingLogic.isLastStep(onboardingStep)) obTr("Klart") else obTr("Nästa")
         ) { _, _ ->
             captureOnboardingStep(layout)
             if (OnboardingLogic.isLastStep(onboardingStep)) {
                 finishOnboarding(save = true)
             } else {
                 if (onboardingStep == OnboardingLogic.STEP_PROFILE) {
-                    applyOnboardingProfile()
-                    initOnboardingSettingsFromPrefs()
+                    // Staged (v10.38): profilen tillämpas först vid
+                    // Klart; steg 3 får bara dess förval.
+                    initOnboardingSettingsForStagedProfile()
                 }
                 onboardingStep = OnboardingLogic.nextStep(onboardingStep)
                 showOnboardingStep()
@@ -1266,8 +1422,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     /**
-     * Profilsteget: befintligt profilnamn aktiverar den profilen,
-     * nytt namn döper om aktiva profilen.
+     * Profilsteget, tillämpat först vid Klart (v10.38): befintligt
+     * profilnamn aktiverar den profilen, nytt namn döper om aktiva.
      */
     private fun applyOnboardingProfile() {
         val name = ProfileLogic.sanitizeName(onboardingProfileName)
@@ -1288,9 +1444,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun finishOnboarding(save: Boolean) {
+        // Tillståndet kan ha ändrats medan guiden var öppen (autostart,
+        // auto-vakt, export): Klart får då inte tillämpa staged val
+        // mitt i inspelning/vakt/export. Dialogen blir kvar så
+        // användaren kan vänta eller hoppa över (v10.38).
+        if (save && toastIfBlocked(
+                ChangeGuardLogic.onboardingBlock(changeGuardState()),
+                tr("Stoppa inspelningen först"),
+            )
+        ) return
         onboardingDialog?.dismiss()
         onboardingDialog = null
         if (save) {
+            // Staged profil tillämpas först nu, före steg-3-valen så
+            // de sparas i rätt profil.
+            applyOnboardingProfile()
             val pro = isPro()
             val editor = videoPrefs().edit()
                 .putBoolean("buffer_mode", obBufferOn)
@@ -1312,10 +1480,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             refreshGuardService()
             if (recording == null && !sessionActive) bindCamera()
             setRecordingUi(recording != null)
+            // Staged språk tillämpas sist (v10.38).
+            val languageChanged =
+                onboardingStagedLanguage != LanguageStore.choice(this)
+            if (languageChanged) {
+                LanguageStore.setChoice(this, onboardingStagedLanguage)
+                appLanguage = LanguageStore.effective(this)
+            }
+            LanguageStore.setOnboardingDone(this)
+            updateProfileLabel()
+            if (languageChanged) recreate()
+        } else {
+            // Hoppa över (v10.38): staged språk/profil/inställningar
+            // tillämpas inte alls; guiden markeras bara som klar.
+            LanguageStore.setOnboardingDone(this)
+            updateProfileLabel()
         }
-        LanguageStore.setOnboardingDone(this)
-        updateProfileLabel()
-        if (onboardingLanguageChanged) recreate()
     }
 
     private fun showExportSettings() {
@@ -2516,7 +2696,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         segmentIndex++
         currentSegmentLocked = false
         val state = SegmentState(sessionTrigger, System.currentTimeMillis(),
-            bufferOwned = sessionBuffer, sessionId = currentSessionId)
+            bufferOwned = sessionBuffer, sessionId = currentSessionId,
+            bufferWindowMs = sessionBufferMs)
         currentSegmentState = state
         hudSamples = state.hudSamples
         locationSamples = state.locationSamples
@@ -2727,22 +2908,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // som olåst buffert och raderas utan HUD efter 2 minuter.
         val sessionEndedForSegment = state.sessionId == endedSessionId ||
             state.sessionId != currentSessionId
-        // Sessionens buffertfönster (5 min med Pro) – standardvärdet
-        // 2 min gjorde att sent avslutade linser i Pro-bufferten
-        // missade låset och raderades trots SPARA (v10.36).
+        // Segmentets eget sessionsfönster (5 min med Pro, v10.38) –
+        // standardvärdet 2 min gjorde att sent avslutade linser i
+        // Pro-bufferten missade låset och raderades trots SPARA (v10.36).
+        val segmentWindowMs = when {
+            state.bufferWindowMs > 0L -> state.bufferWindowMs
+            sessionBufferMs > 0L -> sessionBufferMs
+            else -> bufferMs()
+        }
         val lateLocked = HudExportLogic.lateSegmentInLockWindow(
             state.bufferOwned, state.startedWallMs, lastBufferLockEventMs,
-            bufferMs = if (sessionBufferMs > 0L) sessionBufferMs else bufferMs())
+            bufferMs = segmentWindowMs)
         val lockedNow = locked || state.locked || segmentStore.isLocked(sourceUri) ||
             lateLocked ||
             (sessionEndedForSegment && endedSessionManualStop && state.bufferOwned)
         segmentStore.register(
             sourceUri, locked = lockedNow, bufferOwned = state.bufferOwned,
-            createdAtMs = segmentCreatedAtMs,
+            createdAtMs = segmentCreatedAtMs, bufferWindowMs = segmentWindowMs,
         )
         // Loopen får aldrig radera ett original som väntar på lås/export.
         val protected = deferredBufferExports.map { it.sourceUri.toString() }.toSet() +
-            sourceUri.toString()
+            exportingSourceUris + sourceUri.toString()
         segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = protected)
         val decision = HudExportLogic.decide(
             burnHud = burnHud,
@@ -2789,18 +2975,29 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      * exportposter/sampel – de omkodas aldrig. Körs vid segmentavslut,
      * exportcallback, sessionsstart och sessionsslut (v10.32).
      */
-    private fun cleanupExpiredBuffer() {
+    private fun cleanupExpiredBuffer(windowMs: Long = bufferMs()) {
+        // Aldrig kortare fönster än sessionen som skapade segmenten
+        // (v10.38): varje post bär sitt eget sessionsfönster som golv
+        // i BufferLogic, och källor som väntar på/pågår i HUD-export
+        // skyddas helt. Profilbyte/Pro av efter en 5-minuterssession
+        // kan alltså inte radera köade exporter eller deras kopior
+        // i efterhand med ett 2-minutersfönster.
         val expiredPending = BufferLogic.pendingExpired(
             deferredBufferExports.map { it.pending }, System.currentTimeMillis(),
-            bufferMs(),
+            windowMs,
         ).map { it.uri }.toSet()
         if (expiredPending.isNotEmpty()) {
             deferredBufferExports.removeAll { it.sourceUri.toString() in expiredPending }
         }
-        // Utgången väntande telemetri kastas med segmentet (v10.36).
-        val cutoff = System.currentTimeMillis() - bufferMs()
-        pendingTelemetry.removeAll { it.segmentCreatedAtMs in 1..cutoff }
-        segmentStore.deleteExpiredBuffer(bufferMs = bufferMs())
+        // Utgången väntande telemetri kastas med segmentet (v10.36),
+        // med segmentets eget fönster som golv (v10.38).
+        val nowMs = System.currentTimeMillis()
+        pendingTelemetry.removeAll { pending ->
+            val itemWindowMs = maxOf(windowMs, pending.state.bufferWindowMs)
+            pending.segmentCreatedAtMs in 1..(nowMs - itemWindowMs)
+        }
+        segmentStore.deleteExpiredBuffer(
+            bufferMs = windowMs, protectedUris = exportingSourceUris.toSet())
     }
 
     /** Släpper väntande buffertsegment som nu är låsta till HUD-export. */
@@ -2868,7 +3065,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 segmentCreatedAtMs = deferred.segmentCreatedAtMs,
             )
         }
-        cleanupExpiredBuffer()
+        // Sessionens eget fönster, inte aktuellt (v10.38).
+        cleanupExpiredBuffer(windowMs)
     }
 
     /** Original vars HUD-export misslyckades, beständigt märkta i filmlistan. */
@@ -2927,11 +3125,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     copyUri = uri.toString(), sizeBytes = 0L,
                     sourceCreatedAtMs = segmentCreatedAtMs,
                     locked = lockedNow, bufferOwned = bufferOwned,
+                    bufferWindowMs = state.bufferWindowMs,
                 )
                 segmentStore.register(
                     uri, locked = copyRecord.locked,
                     bufferOwned = copyRecord.bufferOwned,
                     createdAtMs = copyRecord.createdAtMs,
+                    bufferWindowMs = copyRecord.bufferWindowMs,
                 )
                 if (lastVideoUri == sourceUri) lastVideoUri = uri
                 if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
@@ -2939,7 +3139,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     segmentStore.remove(sourceUri)
                 }
                 val protected = deferredBufferExports.map { it.sourceUri.toString() }.toSet() +
-                    uri.toString()
+                    exportingSourceUris + uri.toString()
                 segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = protected)
             }
             var displayMessage = message
