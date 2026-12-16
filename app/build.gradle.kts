@@ -3,10 +3,28 @@ import java.util.Base64
 
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
+    // namespace behålls som com.speedcam.gps (kodpaket/BuildConfig);
+    // applicationId är det publika paketnamnet på Google Play (v10.40,
+    // Olegs val). OBS: nytt applicationId = separat app på telefonen,
+    // gamla testinstallationen (com.speedcam.gps.stabilizertest) och
+    // dess inställningar/data följer inte med.
     namespace = "com.speedcam.gps"
     compileSdk = 35
-    defaultConfig { applicationId = "com.speedcam.gps.stabilizertest"; minSdk = 29; targetSdk = 35; versionCode = 46; versionName = "10.39-ikon"
+    defaultConfig { applicationId = "com.speedcamgps.app"; minSdk = 29; targetSdk = 35; versionCode = 47; versionName = "10.40-play"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    // BuildConfig.DEBUG styr testupplåsningen: bara i debug-build,
+    // aldrig i release/AAB (v10.40).
+    buildFeatures { buildConfig = true }
+    buildTypes {
+        release {
+            // Ingen minifiering ännu: håll releasebygget så likt det
+            // testade debugbygget som möjligt inför första Play-
+            // uppladdningen. Signering sker med Olegs upload keystore
+            // (se docs/PLAY-CHECKLIST.md) – inga nycklar i repot.
+            isMinifyEnabled = false
+            isShrinkResources = false
+        }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
@@ -22,8 +40,9 @@ dependencies {
     implementation("androidx.camera:camera-video:$cameraX")
     implementation("androidx.camera:camera-view:$cameraX")
     implementation("com.google.android.gms:play-services-location:21.3.0")
-    // SpeedCam Pro-köp via Google Play (v10.35). Riktig betalning kräver
-    // Play Console-produkten "speedcam_pro" – se docs/PRO.md.
+    // SpeedCam Pro-prenumeration via Google Play (v10.40). Riktig
+    // betalning kräver Play Console-prenumerationen "speedcam_pro"
+    // med base plans monthly/yearly – se docs/PRO.md.
     implementation("com.android.billingclient:billing:7.1.1")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
