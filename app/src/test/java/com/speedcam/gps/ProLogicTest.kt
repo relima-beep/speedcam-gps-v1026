@@ -5,7 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Tester för Pro-lås och entitlement (v10.35). */
+/** Tester för Pro-lås, entitlement och prenumeration (v10.35/v10.40). */
 class ProLogicTest {
 
     @Test
@@ -190,6 +190,107 @@ class ProLogicTest {
                 sessionActive = false, capturedSessionMs = 0L,
                 prefMinutes = 5, isPro = true,
             ),
+        )
+    }
+
+    // ---- Prenumeration (v10.40) ----
+
+    @Test
+    fun subscription_plansAndPrices() {
+        assertEquals("speedcam_pro", ProLogic.PRODUCT_ID)
+        assertEquals("monthly", ProLogic.BillingPlan.MONTHLY.basePlanId)
+        assertEquals("P1M", ProLogic.BillingPlan.MONTHLY.billingPeriod)
+        assertEquals(89, ProLogic.BillingPlan.MONTHLY.fallbackPriceSek)
+        assertEquals("yearly", ProLogic.BillingPlan.YEARLY.basePlanId)
+        assertEquals("P1Y", ProLogic.BillingPlan.YEARLY.billingPeriod)
+        assertEquals(700, ProLogic.BillingPlan.YEARLY.fallbackPriceSek)
+        // Årsplanen sparar 89*12-700 = 368 kr.
+        assertEquals(368, ProLogic.YEARLY_SAVINGS_SEK)
+        assertEquals(
+            ProLogic.BillingPlan.MONTHLY,
+            ProLogic.BillingPlan.fromBasePlanId("monthly"),
+        )
+        assertEquals(
+            ProLogic.BillingPlan.YEARLY,
+            ProLogic.BillingPlan.fromBasePlanId("yearly"),
+        )
+        assertEquals(null, ProLogic.BillingPlan.fromBasePlanId("weekly"))
+        assertEquals(null, ProLogic.BillingPlan.fromBasePlanId(null))
+    }
+
+    @Test
+    fun subscription_selectOfferPicksBasePlanWithoutIntro() {
+        val offers = listOf(
+            ProLogic.OfferInfo("monthly", "P1M", "intro-offer"),
+            ProLogic.OfferInfo("monthly", "P1M", null),
+            ProLogic.OfferInfo("yearly", "P1Y", null),
+            // Fel period för yearly ska aldrig väljas.
+            ProLogic.OfferInfo("yearly", "P1M", null),
+        )
+        assertEquals(
+            ProLogic.OfferInfo("monthly", "P1M", null),
+            ProLogic.selectOffer(ProLogic.BillingPlan.MONTHLY, offers),
+        )
+        assertEquals(
+            ProLogic.OfferInfo("yearly", "P1Y", null),
+            ProLogic.selectOffer(ProLogic.BillingPlan.YEARLY, offers),
+        )
+        // Saknas planen hos Play blir det null (appen säger det ärligt).
+        assertEquals(
+            null,
+            ProLogic.selectOffer(ProLogic.BillingPlan.YEARLY, offers.take(2)),
+        )
+        assertEquals(
+            null,
+            ProLogic.selectOffer(ProLogic.BillingPlan.MONTHLY, emptyList()),
+        )
+    }
+
+    @Test
+    fun subscription_onlyPurchasedEntitles() {
+        // PURCHASED = aktiv, grace period eller uppsagd till periodslut.
+        assertTrue(
+            ProLogic.subscriptionEntitled(ProLogic.PurchaseStateKind.PURCHASED)
+        )
+        // Väntande betalning låser aldrig upp.
+        assertFalse(
+            ProLogic.subscriptionEntitled(ProLogic.PurchaseStateKind.PENDING)
+        )
+        assertFalse(
+            ProLogic.subscriptionEntitled(ProLogic.PurchaseStateKind.UNSPECIFIED)
+        )
+    }
+
+    @Test
+    fun testUnlock_debugOnlyNeverInRelease() {
+        assertTrue(ProLogic.testUnlockEffective(testUnlockPref = true, debugBuild = true))
+        // Release/AAB: sparad testupplåsning ger aldrig Pro.
+        assertFalse(ProLogic.testUnlockEffective(testUnlockPref = true, debugBuild = false))
+        assertFalse(ProLogic.testUnlockEffective(testUnlockPref = false, debugBuild = true))
+        assertFalse(
+            ProLogic.entitlement(
+                subscriptionActive = false, testUnlockPref = true, debugBuild = false,
+            ).isPro
+        )
+        assertTrue(
+            ProLogic.entitlement(
+                subscriptionActive = false, testUnlockPref = true, debugBuild = true,
+            ).isPro
+        )
+        // Aktiv prenumeration ger Pro i båda buildtyperna.
+        assertTrue(
+            ProLogic.entitlement(
+                subscriptionActive = true, testUnlockPref = false, debugBuild = false,
+            ).isPro
+        )
+    }
+
+    @Test
+    fun subscription_manageUrl() {
+        assertEquals(
+            "https://play.google.com/store/account/subscriptions" +
+                "?sku=speedcam_pro&package=com.speedcamgps.app",
+            ProLogic.manageSubscriptionUrl("com.speedcamgps.app"),
         )
     }
 }
