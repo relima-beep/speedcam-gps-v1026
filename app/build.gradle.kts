@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Base64
+
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.speedcam.gps"
@@ -32,11 +35,16 @@ dependencies {
 // Den här uppgiften avkodar dem till src/main/res/ före resursbearbetning,
 // så en ren checkout (t.ex. GitHub Actions) bygger utan PNG:er i repot.
 // Idempotent: skriver bara filer vars innehåll skiljer sig.
+// OBS: java.* måste importeras (överst i filen) – i Gradle Kotlin DSL
+// skuggar `java`-extensionen paketet, så java.util.Base64/java.io.File
+// ger "Unresolved reference: util/io" (Actions #146).
+val iconResDir = layout.projectDirectory.dir("src/main/res").asFile
+val iconSrcDir = layout.projectDirectory.dir("icon-base64").asFile
 val decodeLauncherIcons = tasks.register("decodeLauncherIcons") {
     description = "Avkodar base64-ikonen i icon-base64/ till src/main/res/"
     doLast {
-        val resDir = layout.projectDirectory.dir("src/main/res").asFile
-        val srcDir = layout.projectDirectory.dir("icon-base64").asFile
+        val resDir = iconResDir
+        val srcDir = iconSrcDir
         srcDir.listFiles { f -> f.extension == "b64" }
             ?.sortedBy { it.name }
             ?.forEach { file ->
@@ -44,9 +52,9 @@ val decodeLauncherIcons = tasks.register("decodeLauncherIcons") {
                 val b64 = StringBuilder()
                 fun flush() {
                     if (targets.isEmpty()) return
-                    val bytes = java.util.Base64.getMimeDecoder().decode(b64.toString())
+                    val bytes = Base64.getMimeDecoder().decode(b64.toString())
                     targets.forEach { target ->
-                        val out = java.io.File(resDir, target)
+                        val out = File(resDir, target)
                         out.parentFile.mkdirs()
                         if (!out.exists() || !out.readBytes().contentEquals(bytes)) {
                             out.writeBytes(bytes)
