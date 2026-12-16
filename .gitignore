@@ -7,3 +7,6 @@ local.properties
 captures/
 .externalNativeBuild/
 .cxx/
+
+# Genererade av decodeLauncherIcons ur app/icon-base64/ (v10.39)
+app/src/main/res/mipmap-*/ic_launcher*.png
