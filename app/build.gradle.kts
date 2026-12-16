@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.speedcam.gps"
     compileSdk = 35
-    defaultConfig { applicationId = "com.speedcam.gps.stabilizertest"; minSdk = 29; targetSdk = 35; versionCode = 44; versionName = "10.37-sprak"
+    defaultConfig { applicationId = "com.speedcam.gps.stabilizertest"; minSdk = 29; targetSdk = 35; versionCode = 45; versionName = "10.38-fixpaket"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
