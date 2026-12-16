@@ -36,7 +36,7 @@ class AppInstrumentedTest {
             scenario.onActivity { activity ->
                 assertFalse(activity.isFinishing)
                 assertNotNull(activity.window.decorView)
-                assertEquals("com.speedcam.gps.stabilizertest", activity.packageName)
+                assertEquals("com.speedcamgps.app", activity.packageName)
             }
         }
     }
