@@ -2,10 +2,17 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.38-fixpaket** (`versionCode 45`; 10.30 reserverad för bakgrundsfixen)  
+Aktuell version: **10.39-ikon** (`versionCode 46`; 10.30 reserverad för bakgrundsfixen)  
 Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
 
 ## Funktioner
+
+- Appikon (v10.39): falköga med kamerabländare, stor röd REC och
+  digital hastighet "88 km/h" på svart; adaptive icon + legacy-
+  ikoner i alla densiteter. PNG:erna ligger base64-kodade i
+  `app/icon-base64/` (binärt kan inte laddas upp via connectorn)
+  och avkodas till `res/` av Gradle-uppgiften `decodeLauncherIcons`
+  vid bygge; Play-ikonen 512×512 finns bara lokalt, inte i repot
 
 - Språkval (v10.37): 16 språk + systemstandard (svenska, engelska,
   kinesiska, arabiska med RTL, ryska, tyska, franska, spanska,
