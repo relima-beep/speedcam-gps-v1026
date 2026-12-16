@@ -265,4 +265,141 @@ object OnboardingLogic {
     fun nextStep(step: Int): Int = (step + 1).coerceAtMost(LAST_STEP)
     fun previousStep(step: Int): Int = (step - 1).coerceAtLeast(STEP_LANGUAGE)
     fun isLastStep(step: Int): Boolean = step >= LAST_STEP
+
+    /**
+     * Räknas som befintliga användardata (uppgradering) inför guiden
+     * (v10.38). Billing-cachen (pro_entitlement) ingår medvetet INTE:
+     * den skrivs vid varje start även utan köp, så en nyinstallation
+     * som avbröts mitt i guiden (rotation, processdöd) räknades som
+     * uppgradering och guiden försvann för alltid.
+     */
+    fun hasExistingData(
+        hasVideoSettings: Boolean,
+        hasCameraSettings: Boolean,
+        hasSegmentIndex: Boolean,
+    ): Boolean = hasVideoSettings || hasCameraSettings || hasSegmentIndex
+
+    /** Guidens steg-3-val, staged tills användaren trycker Klart. */
+    data class Settings(
+        val lensMode: Int,
+        val quality: Int,
+        val bufferOn: Boolean,
+        val bufferMinutes: Int,
+        val autostartDrive: Boolean,
+        val cameraWarning: Boolean,
+        val speedWarning: Boolean,
+    )
+
+    /**
+     * Steg 3:s förval ur den valda profilens sparade inställningar
+     * (v10.38): profilen tillämpas inte i förväg, så "Hoppa över"
+     * verkligen avbryter. Nycklar som saknas eller är trasiga i
+     * profilen faller tillbaka på [fallback] (nuvarande inställningar).
+     */
+    fun settingsFromProfile(
+        profileSettings: Map<String, String>,
+        fallback: Settings,
+    ): Settings {
+        fun int(key: String, default: Int): Int =
+            (ProfileLogic.decodeValue(
+                profileSettings["${SettingsLogic.PREFS_NAME}:$key"] ?: "",
+            ) as? Int) ?: default
+        fun bool(key: String, default: Boolean): Boolean =
+            (ProfileLogic.decodeValue(
+                profileSettings["${SettingsLogic.PREFS_NAME}:$key"] ?: "",
+            ) as? Boolean) ?: default
+        return Settings(
+            lensMode = int("lens_mode", fallback.lensMode),
+            quality = int("quality_level", fallback.quality),
+            bufferOn = bool("buffer_mode", fallback.bufferOn),
+            bufferMinutes = int("buffer_minutes", fallback.bufferMinutes),
+            autostartDrive = bool(
+                SettingsLogic.KEY_AUTOSTART_DRIVE, fallback.autostartDrive),
+            cameraWarning = bool(
+                SettingsLogic.KEY_CAMERA_WARNING, fallback.cameraWarning),
+            speedWarning = bool(
+                SettingsLogic.KEY_SPEED_WARNING, fallback.speedWarning),
+        )
+    }
+}
+
+/**
+ * När språk-/profilbyte och startguiden måste blockeras (v10.38).
+ *
+ * Ett byte binder om kameran (profil) eller återskapar aktiviteten
+ * (språk/guide med språkbyte). Det får aldrig ske medan inspelning
+ * pågår, medan front-/extralinsfilen fortfarande avslutas efter
+ * huvudlinsens stopp, eller – för språk/guide – medan
+ * parkeringsvakten är armerad eller en HUD-export pågår: vakten och
+ * exportskyddet lever i aktivitetens minne och skulle tyst försvinna
+ * vid recreate. Profilbyte med aktiv vakt är däremot tillåtet, men
+ * vakten synkas mot nya profilen (se [guardActionAfterProfileApply]).
+ */
+object ChangeGuardLogic {
+    enum class Block { NONE, RECORDING, FINALIZING, PARKING_GUARD, EXPORTING }
+
+    /** Tillstånd som avgör om ett byte är säkert just nu. */
+    data class State(
+        val recording: Boolean,
+        val sessionActive: Boolean,
+        /** Frontfilen avslutas fortfarande efter huvudlinsens stopp. */
+        val frontFinalizing: Boolean,
+        /** Någon extralinsfil (Alla linser) avslutas fortfarande. */
+        val extraFinalizing: Boolean,
+        val parkingGuardActive: Boolean,
+        val pendingExports: Int,
+    )
+
+    private fun recordingBlock(state: State): Block = when {
+        state.recording || state.sessionActive -> Block.RECORDING
+        state.frontFinalizing || state.extraFinalizing -> Block.FINALIZING
+        else -> Block.NONE
+    }
+
+    /** Profilbyte binder om kameran: blockeras av inspelning/avslut. */
+    fun profileSwitchBlock(state: State): Block = recordingBlock(state)
+
+    /**
+     * Radering av aktiv profil tillämpar nästa profil direkt och
+     * blockeras som ett profilbyte; radering av inaktiv profil rör
+     * varken kamera eller inställningar och är alltid tillåten.
+     */
+    fun deleteProfileBlock(isActive: Boolean, state: State): Block =
+        if (isActive) recordingBlock(state) else Block.NONE
+
+    /** Språkbyte återskapar aktiviteten: blockeras även av vakt/export. */
+    fun languageSwitchBlock(state: State): Block {
+        val recording = recordingBlock(state)
+        if (recording != Block.NONE) return recording
+        return when {
+            state.parkingGuardActive -> Block.PARKING_GUARD
+            state.pendingExports > 0 -> Block.EXPORTING
+            else -> Block.NONE
+        }
+    }
+
+    /** Startguiden kan byta både språk och profil: samma blockering. */
+    fun onboardingBlock(state: State): Block = languageSwitchBlock(state)
+
+    enum class GuardAction { KEEP, STOP_GUARD }
+
+    /**
+     * Vaktsynk vid profilbyte (v10.38): har nya profilen parkeringsläge
+     * av och vakten är armerad utan inspelning ska vakten stängas av –
+     * samma regel som när parkeringsläget stängs av i vaktinställningarna.
+     * Annars förblir sensorn armerad, ett ryck startar parkeringsevent
+     * trots att profilen säger av, och autostart blockeras av den
+     * kvarglömda vakten. Profil med parkeringsläge på armerar inte
+     * vakten direkt; auto-vakten efter stillastående sköter det.
+     */
+    fun guardActionAfterProfileApply(
+        parkingModeEnabled: Boolean,
+        parkingGuardActive: Boolean,
+        recordingOrSession: Boolean,
+    ): GuardAction =
+        if (!parkingModeEnabled && parkingGuardActive && !recordingOrSession) {
+            GuardAction.STOP_GUARD
+        } else {
+            GuardAction.KEEP
+        }
 }
