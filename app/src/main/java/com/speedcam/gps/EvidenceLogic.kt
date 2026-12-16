@@ -204,7 +204,7 @@ object EvidenceLogic {
      * SpeedCam_GPS_<millis>.csv där millis är segmentets sluttid, så den
      * CSV vars tid ligger närmast filmens sluttid väljs – men bara inom
      * [maxDiffMs]. Fönstret är medvetet trångt (20 s): buffertsegment är
-     * 30 s, så ett vidare fönster kan plocka grannsegmentets CSV om den
+     * 60 s (v10.41), så ett vidare fönster kan plocka grannsegmentets CSV om den
      * egna saknas, och rapporten skulle redovisa fel körning. Hellre
      * ärligt "telemetri saknas" än fel data i ett bevisklipp.
      */

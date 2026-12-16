@@ -9,7 +9,7 @@ import org.junit.Test
 class FocusLogicTest {
 
     @Test
-    fun `mittfokus direkt efter bindning och sedan var tredje sekund`() {
+    fun `mittfokus direkt efter bindning och sedan var sjätte sekund`() {
         val focus = FocusStateMachine()
         assertEquals(FocusAction.FOCUS_CENTER, focus.tick(1_000L))
         assertEquals(FocusAction.NONE, focus.tick(1_500L))
@@ -26,9 +26,7 @@ class FocusLogicTest {
         assertTrue(focus.tapActiveAt(1_000L))
         assertEquals(0.25f, focus.tapX, 0.0001f)
         assertEquals(0.75f, focus.tapY, 0.0001f)
-        // Ingen mitt-omfokusering medan tryckfokus gäller, inte ens
-        // när det vanliga intervallet passerat.
-        assertEquals(FocusAction.NONE, focus.tick(1_000L + FocusLogic.REFOCUS_INTERVAL_MS))
+        // Ingen mitt-omfokusering medan tryckfokus gäller.
         assertEquals(FocusAction.NONE, focus.tick(1_000L + FocusLogic.TAP_HOLD_MS - 1))
         assertFalse(focus.tapActiveAt(1_000L + FocusLogic.TAP_HOLD_MS))
         assertEquals(FocusAction.FOCUS_CENTER, focus.tick(1_000L + FocusLogic.TAP_HOLD_MS))
@@ -103,5 +101,20 @@ class FocusLogicTest {
         assertEquals("FOKUS AUTO", FocusLogic.label(FocusMode.AUTO, tapActive = false))
         assertEquals("FOKUS TRYCK", FocusLogic.label(FocusMode.CENTER, tapActive = true))
         assertEquals("FOKUS TRYCK", FocusLogic.label(FocusMode.AUTO, tapActive = true))
+    }
+
+    @Test
+    fun `kraftig rörelse skjuter upp omfokusering men inte första fokus`() {
+        val focus = FocusStateMachine()
+        // Första fokuseringen efter bindning görs även vid skak.
+        assertEquals(FocusAction.FOCUS_CENTER, focus.tick(1_000L, shaking = true))
+        // Periodisk omfokusering skjuts upp så länge det skakar...
+        assertEquals(FocusAction.NONE,
+            focus.tick(1_000L + FocusLogic.REFOCUS_INTERVAL_MS, shaking = true))
+        assertEquals(FocusAction.NONE,
+            focus.tick(1_000L + FocusLogic.REFOCUS_INTERVAL_MS + 2_000L, shaking = true))
+        // ...och görs direkt när det lugnat sig.
+        assertEquals(FocusAction.FOCUS_CENTER,
+            focus.tick(1_000L + FocusLogic.REFOCUS_INTERVAL_MS + 2_500L, shaking = false))
     }
 }

@@ -17,8 +17,8 @@ object BufferLogic {
     /** Extra inspelning efter en händelse innan klippet stängs/låses. */
     const val POST_EVENT_MS = 10_000L
 
-    /** Buffertsegmentens längd. */
-    const val SEGMENT_MS = 30_000L
+    /** Buffertsegmentens längd (60 s sedan v10.41, var 30 s: färre filer). */
+    const val SEGMENT_MS = 60_000L
 
     enum class SessionKind { MANUAL, AUTOSTART, PARKING, BUFFER }
 

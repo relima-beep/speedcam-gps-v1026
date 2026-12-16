@@ -278,4 +278,10 @@ class BufferLogicTest {
             BufferLogic.expiredBufferUris(
                 listOf(copy), now, bufferMs = 120_000L).isEmpty())
     }
+
+    @Test
+    fun segmentLengthIsSixtySeconds() {
+        // v10.41: 60 s-segment (var 30 s) ger hälften så många filer.
+        assertEquals(60_000L, BufferLogic.SEGMENT_MS)
+    }
 }

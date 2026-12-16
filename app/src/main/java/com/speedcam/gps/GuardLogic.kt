@@ -84,14 +84,26 @@ object ParkingLogic {
 }
 
 /**
- * Incidentdetektor: ett ordentligt ryck krävs, cirka 3,5 g med snabb
- * förändring bekräftat av ännu ett högt värde inom 250 ms, eller cirka
- * 4,6 g direkt. Samma trösklar i inspelning och parkeringsvakt.
+ * Incidentdetektor: ett ordentligt ryck krävs. v10.41 gjorde den
+ * mycket mindre känslig efter Olegs telefontest 2026-12-16, där
+ * gång/skak i handen låste buffertsegment var 2-3:e minut:
+ * - Direkt incident bara vid mycket kraftig stöt, cirka 5,9 g med
+ *   stor snabb förändring.
+ * - Annars krävs ett starkt ryck (cirka 4,5 g) bekräftat av TVÅ
+ *   ytterligare höga värden (cirka 3,7 g) inom 500 ms – ihållande
+ *   kraft, inte en enstaka skaktopp. Gångtoppar i handen når
+ *   sällan över cirka 3,5 g och faller snabbt tillbaka.
+ * - Fall följt av stöt kräver cirka 4,9 g.
+ * - 60 sekunders spärr mellan incidenter (var 20 s), så en skakig
+ *   sträcka inte låser segment om och om igen.
+ * Samma trösklar i inspelning och parkeringsvakt. Manuell REC
+ * stoppas aldrig av detektorn (det styrs av BufferLogic).
  */
 class IncidentDetector {
     private var lastMagnitude = 9.8f
     private var freeFallTimestamp = 0L
     private var candidateTimestamp = 0L
+    private var confirmCount = 0
     private var lastTriggerTimestamp = 0L
 
     /** Mata in ett accelerometervärde (m/s², total magnitud). Sant = incident. */
@@ -102,22 +114,33 @@ class IncidentDetector {
         if (magnitude < 3.0f) freeFallTimestamp = nowElapsedMs
         val change = kotlin.math.abs(magnitude - lastMagnitude)
         lastMagnitude = magnitude
-        val severeImpact = magnitude >= 45f && change >= 30f
-        val strongJerk = magnitude >= 34f && change >= 24f
+        val severeImpact = magnitude >= 58f && change >= 42f
+        val strongJerk = magnitude >= 44f && change >= 32f
         val impactAfterFall = freeFallTimestamp > 0L &&
-            nowElapsedMs - freeFallTimestamp in 0L..1800L && magnitude >= 38f
+            nowElapsedMs - freeFallTimestamp in 0L..1800L && magnitude >= 48f
         val candidateAge = nowElapsedMs - candidateTimestamp
-        val confirmed = candidateTimestamp > 0L && candidateAge in 1L..250L && magnitude >= 28f
+        var confirmed = false
         if (strongJerk || impactAfterFall) {
-            if (candidateTimestamp == 0L || candidateAge > 250L) candidateTimestamp = nowElapsedMs
-        } else if (candidateAge > 250L) {
+            if (candidateTimestamp == 0L || candidateAge > CONFIRM_WINDOW_MS) {
+                candidateTimestamp = nowElapsedMs
+                confirmCount = 0
+            }
+        } else if (candidateTimestamp > 0L && candidateAge in 1L..CONFIRM_WINDOW_MS &&
+            magnitude >= CONFIRM_MAGNITUDE
+        ) {
+            // Bekräftande högt värde: två sådana inom fönstret krävs.
+            confirmCount++
+            confirmed = confirmCount >= CONFIRM_COUNT
+        } else if (candidateAge > CONFIRM_WINDOW_MS) {
             candidateTimestamp = 0L
+            confirmCount = 0
         }
         if ((severeImpact || confirmed) &&
-            (lastTriggerTimestamp == 0L || nowElapsedMs - lastTriggerTimestamp > 20_000L)
+            (lastTriggerTimestamp == 0L || nowElapsedMs - lastTriggerTimestamp > COOLDOWN_MS)
         ) {
             lastTriggerTimestamp = nowElapsedMs
             candidateTimestamp = 0L
+            confirmCount = 0
             return true
         }
         return false
@@ -127,7 +150,20 @@ class IncidentDetector {
         lastMagnitude = 9.8f
         freeFallTimestamp = 0L
         candidateTimestamp = 0L
+        confirmCount = 0
         lastTriggerTimestamp = 0L
+    }
+
+    companion object {
+        /** Fönster för bekräftande värden efter ett starkt ryck. */
+        const val CONFIRM_WINDOW_MS = 500L
+
+        /** Bekräftande värden som krävs (cirka 3,7 g vardera). */
+        const val CONFIRM_COUNT = 2
+        const val CONFIRM_MAGNITUDE = 36f
+
+        /** Spärrtid mellan incidenter: högst en låsning per minut. */
+        const val COOLDOWN_MS = 60_000L
     }
 }
 

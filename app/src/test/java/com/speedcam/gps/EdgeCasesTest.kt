@@ -261,24 +261,29 @@ class EdgeCasesTest {
     @Test
     fun incident_exactThresholds() {
         val detector = IncidentDetector()
-        // Strax under stark-ryck-tröskeln (34) bekräftar aldrig.
-        assertFalse(detector.onMagnitude(33.9f, 1_000L))
-        assertFalse(detector.onMagnitude(33.9f, 1_100L))
-        // Exakt 34 med tillräcklig förändring + bekräftelse på exakt 28.
+        // Strax under stark-ryck-tröskeln (44, v10.41) bekräftar aldrig.
+        assertFalse(detector.onMagnitude(43.9f, 1_000L))
+        assertFalse(detector.onMagnitude(43.9f, 1_100L))
+        assertFalse(detector.onMagnitude(43.9f, 1_200L))
+        // Exakt 44 med tillräcklig förändring + två bekräftelser på
+        // exakt 36 inom fönstret.
         val d2 = IncidentDetector()
-        assertFalse(d2.onMagnitude(34f, 1_000L))
-        assertTrue(d2.onMagnitude(28f, 1_100L))
+        assertFalse(d2.onMagnitude(44f, 1_000L))
+        assertFalse(d2.onMagnitude(36f, 1_100L))
+        assertTrue(d2.onMagnitude(36f, 1_200L))
     }
 
     @Test
     fun incident_confirmationWindowBoundary() {
         val inTime = IncidentDetector()
-        assertFalse(inTime.onMagnitude(36f, 1_000L))
-        assertTrue(inTime.onMagnitude(30f, 1_250L)) // exakt 250 ms: bekräftat
+        assertFalse(inTime.onMagnitude(46f, 1_000L))
+        assertFalse(inTime.onMagnitude(38f, 1_250L))
+        assertTrue(inTime.onMagnitude(38f, 1_500L)) // exakt 500 ms: bekräftat
 
         val tooLate = IncidentDetector()
-        assertFalse(tooLate.onMagnitude(36f, 1_000L))
-        assertFalse(tooLate.onMagnitude(30f, 1_251L)) // 251 ms: för sent
+        assertFalse(tooLate.onMagnitude(46f, 1_000L))
+        assertFalse(tooLate.onMagnitude(38f, 1_250L))
+        assertFalse(tooLate.onMagnitude(38f, 1_501L)) // 501 ms: för sent
     }
 
     @Test
@@ -308,31 +313,34 @@ class EdgeCasesTest {
         assertFalse(detector.onMagnitude(Float.POSITIVE_INFINITY, 1_050L))
         assertFalse(detector.onMagnitude(-50f, 1_100L))
         // Detektorn fungerar fortfarande efter ogiltiga värden.
-        assertFalse(detector.onMagnitude(36f, 2_000L))
-        assertTrue(detector.onMagnitude(30f, 2_100L))
+        assertFalse(detector.onMagnitude(46f, 2_000L))
+        assertFalse(detector.onMagnitude(38f, 2_100L))
+        assertTrue(detector.onMagnitude(38f, 2_200L))
     }
 
     @Test
     fun incident_cooldownAndReset() {
         val detector = IncidentDetector()
-        assertTrue(detector.onMagnitude(48f, 10_000L))
-        // Inom 20 s cooldown: ingen ny incident ens vid kraftig smäll.
+        assertTrue(detector.onMagnitude(65f, 10_000L))
+        // Inom 60 s spärrtid (v10.41): ingen ny incident ens vid
+        // kraftig smäll.
         assertFalse(detector.onMagnitude(9.8f, 15_000L))
-        assertFalse(detector.onMagnitude(48f, 29_999L))
-        // Efter cooldown: ny incident möjlig.
-        assertFalse(detector.onMagnitude(9.8f, 30_100L))
-        assertTrue(detector.onMagnitude(48f, 30_200L))
-        // Reset nollställer även cooldown (ny vakt/inspelning).
+        assertFalse(detector.onMagnitude(65f, 69_999L))
+        // Efter spärrtiden: ny incident möjlig.
+        assertFalse(detector.onMagnitude(9.8f, 70_100L))
+        assertTrue(detector.onMagnitude(65f, 70_200L))
+        // Reset nollställer även spärrtiden (ny vakt/inspelning).
         detector.reset()
-        assertTrue(detector.onMagnitude(48f, 31_000L))
+        assertTrue(detector.onMagnitude(65f, 71_000L))
     }
 
     @Test
     fun incident_freeFallThenImpact() {
         val detector = IncidentDetector()
         assertFalse(detector.onMagnitude(1.0f, 1_000L)) // fritt fall
-        assertFalse(detector.onMagnitude(39f, 1_500L)) // nedslag = kandidat
-        assertTrue(detector.onMagnitude(30f, 1_600L)) // bekräftelse
+        assertFalse(detector.onMagnitude(50f, 1_500L)) // nedslag = kandidat
+        assertFalse(detector.onMagnitude(38f, 1_600L)) // bekräftelse 1
+        assertTrue(detector.onMagnitude(38f, 1_700L)) // bekräftelse 2
     }
 
     @Test

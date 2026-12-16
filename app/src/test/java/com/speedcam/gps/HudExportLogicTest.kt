@@ -173,9 +173,10 @@ class HudExportLogicTest {
                 lockEventMs = event, bufferMs = 300_000L,
             ),
         )
+        // 200 s före ligger utanför 2-minutersfönstret + 60 s segment.
         assertFalse(
             HudExportLogic.lateSegmentInLockWindow(
-                bufferOwned = true, segmentStartedMs = event - 180_000L,
+                bufferOwned = true, segmentStartedMs = event - 200_000L,
                 lockEventMs = event, bufferMs = 120_000L,
             ),
         )
@@ -258,7 +259,7 @@ class HudExportLogicTest {
     fun analysisStep_capsFrameCount() {
         // Korta klipp: ursprungliga 33 ms.
         assertEquals(33_333L, HudExportLogic.analysisStepUs(10_000_000L))
-        // 30 s buffertsegment: högst ~450 bildrutor.
+        // 60 s buffertsegment: högst ~450 bildrutor.
         val step30 = HudExportLogic.analysisStepUs(30_000_000L)
         assertTrue(30_000_000L / step30 <= 450L)
         // 3 minuters segment: fortfarande högst ~450 bildrutor, så

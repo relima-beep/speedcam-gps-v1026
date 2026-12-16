@@ -50,12 +50,12 @@ object FocusLogic {
     const val CENTER_Y = 0.5f
 
     /**
-     * Så ofta mittfokus upprepas. Tillräckligt ofta för att bilden
-     * aldrig ska ligga ofokuserad länge, tillräckligt sällan för att
-     * inte jaga fokus i onödan mellan upprepningarna (kamerans
-     * kontinuerliga AF sköter finjusteringen däremellan).
+     * Så ofta mittfokus upprepas. 6 sekunder sedan v10.41 (var 3 s):
+     * Olegs telefontest visade fokusjakt vid skak/mörker, och kamerans
+     * kontinuerliga AF sköter finjusteringen däremellan. Vid kraftig
+     * rörelse skjuts omfokuseringen dessutom upp (se tick).
      */
-    const val REFOCUS_INTERVAL_MS = 3_000L
+    const val REFOCUS_INTERVAL_MS = 6_000L
 
     /** Så länge ett tryckfokus gäller innan fokus återgår till mitten. */
     const val TAP_HOLD_MS = 5_000L
@@ -124,10 +124,13 @@ class FocusStateMachine(mode: FocusMode = FocusMode.CENTER) {
      * I AUTO-läge returneras [FocusAction.RELEASE_TO_AUTO] en gång när
      * tryckfokus går ut, annars [FocusAction.NONE].
      */
-    fun tick(nowMs: Long): FocusAction {
+    fun tick(nowMs: Long, shaking: Boolean = false): FocusAction {
         val tapAt = tapAtMs
         if (tapAt != null) {
             if (nowMs - tapAt < FocusLogic.TAP_HOLD_MS) return FocusAction.NONE
+            // Tryckfokus har gått ut men telefonen skakar kraftigt:
+            // vänta med omfokusering tills det lugnat sig (v10.41).
+            if (shaking && mode == FocusMode.CENTER) return FocusAction.NONE
             // Tryckfokus har gått ut.
             tapAtMs = null
             return if (mode == FocusMode.CENTER) {
@@ -138,6 +141,10 @@ class FocusStateMachine(mode: FocusMode = FocusMode.CENTER) {
             }
         }
         if (mode == FocusMode.AUTO) return FocusAction.NONE
+        // Kraftig rörelse: skjut upp periodisk omfokusering, den ger
+        // bara fokusjakt i skak/mörker (v10.41). Första fokuseringen
+        // efter bindning/lägesbyte görs alltid.
+        if (shaking && lastCenterFocusMs != null) return FocusAction.NONE
         val last = lastCenterFocusMs
         if (last == null || nowMs - last >= FocusLogic.REFOCUS_INTERVAL_MS) {
             lastCenterFocusMs = nowMs

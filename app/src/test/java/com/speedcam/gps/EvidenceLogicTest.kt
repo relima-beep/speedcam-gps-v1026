@@ -181,7 +181,7 @@ class EvidenceLogicTest {
 
     @Test
     fun nearestCsvName_tightWindowRejectsNeighbourSegment() {
-        // Buffertsegment är 30 s: saknas den egna CSV:n ska grannens
+        // Buffertsegment är 60 s: saknas den egna CSV:n ska grannens
         // INTE plockas (v10.36) – hellre ärligt "saknas".
         val names = listOf("SpeedCam_GPS_1700000030000.csv")
         assertNull(EvidenceLogic.nearestCsvName(names, 1700000000000L))

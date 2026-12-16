@@ -39,7 +39,7 @@ Kod-namespace behålls som `com.speedcam.gps`)
   med aktiv stabilisering visad i statusraden; valbart Av / Hårdvara /
   Hårdvara + digital exportstabilisering
 - Bildkvalitet Standard/Hög (1080p)/Max (4K med fallback till 1080p)
-- Autofokus på bildens mitt (standard, omfokusering var 3:e sekund +
+- Autofokus på bildens mitt (standard, omfokusering var 6:e sekund +
   kontinuerlig video-AF där linsen stöder det) och tryck på
   förhandsvisningen för fokus där du trycker, med automatisk
   återgång till mitten efter 5 sekunder; valbart Mitten/Auto (v10.33)
@@ -71,7 +71,7 @@ Kod-namespace behålls som `com.speedcam.gps`)
   autostartade, parkeringsvakts- och incidentfilmer samt frontvideon –
   med tidsstämpel och startorsak inbrända; utan GPS visas `-- km/h` och
   `GPS SÖKER` i stället för att HUD utelämnas
-- Dashcam-buffert 2 min (standard på): kontinuerliga 30 s-segment raderas
+- Dashcam-buffert 2 min (standard på): kontinuerliga 60 s-segment raderas
   automatiskt efter 2 minuter om inget hänt; vid ryck eller SPARA låses
   upp till 2 min före + 10 s efter. Olåsta buffertsegment omkodas inte
   med HUD förrän de låses eller bufferten stoppas manuellt (v10.32), så

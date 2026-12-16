@@ -162,9 +162,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val focusHandler = Handler(Looper.getMainLooper())
     private var focusInFlight = false
     private lateinit var focusRing: View
+    // Senaste accelerometervärde (v10.41): kraftig rörelse skjuter
+    // upp periodisk mittomfokusering så fokus inte jagar i skak/mörker.
+    private var lastAccelMagnitude = 0f
+    private var lastAccelAtMs = 0L
     private val focusTicker = object : Runnable {
         override fun run() {
-            applyFocusAction(focusState.tick(SystemClock.elapsedRealtime()))
+            val now = SystemClock.elapsedRealtime()
+            val shaking = now - lastAccelAtMs < 1_000L && lastAccelMagnitude >= 18f
+            applyFocusAction(focusState.tick(now, shaking))
             focusHandler.postDelayed(this, 500L)
         }
     }
@@ -637,6 +643,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setOnClickListener { toggleParkingGuard() }
         }
         styleUtilityButton(parkingButton)
+        // En rad, aldrig radbrytning (v10.41): PARKERINGSVAKT AV
+        // bröts till två rader och andra raden klipptes av knappens
+        // fasta höjd i Olegs telefontest. Mindre text + ellips vid
+        // långa översättningar i stället för klippning. (Linsknappen
+        // ska däremot få vara flerradig.)
+        parkingButton.maxLines = 1
+        parkingButton.isSingleLine = true
+        parkingButton.ellipsize = android.text.TextUtils.TruncateAt.END
+        parkingButton.textSize = 9f
+        parkingButton.setPadding(dp(2), 0, dp(2), 0)
 
         val quickControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -660,9 +676,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setOnClickListener { saveBufferEvent(incident = false) }
         }
         styleUtilityButton(saveButton)
-        secondRow.addView(settingsButton, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) })
-        secondRow.addView(saveButton, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) })
-        secondRow.addView(parkingButton, LinearLayout.LayoutParams(0, dp(42), 1f))
+        secondRow.addView(settingsButton, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(6) })
+        secondRow.addView(saveButton, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(6) })
+        secondRow.addView(parkingButton, LinearLayout.LayoutParams(0, dp(46), 1f))
         bottomPanel.addView(secondRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         bottomPanel.addView(recordButton, LinearLayout.LayoutParams(-1, dp(54)))
         root.addView(bottomPanel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
@@ -2993,7 +3009,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         )
         // Telemetri följer filmen (v10.36): olåsta buffertsegment får
         // ingen CSV på disk förrän de låses/behålls – tidigare sparades
-        // GPS-CSV för varje 30 s-segment och raderades aldrig, så
+        // GPS-CSV för varje buffertsegment och raderades aldrig, så
         // GPS-historik blev kvar trots att buffertfilmen raderades.
         when {
             decision == HudExportLogic.Decision.DEFER_BUFFER -> Unit // sparas vid lås
@@ -3867,9 +3883,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
-        if (recording == null && !parkingGuardActive) return
         val now = SystemClock.elapsedRealtime()
         val magnitude = kotlin.math.sqrt(event.values[0] * event.values[0] + event.values[1] * event.values[1] + event.values[2] * event.values[2])
+        lastAccelMagnitude = magnitude
+        lastAccelAtMs = now
+        if (recording == null && !parkingGuardActive) return
         // Samma tröskel i inspelning och parkeringsvakt: ordentligt ryck krävs.
         if (!incidentDetector.onMagnitude(magnitude, now)) return
         if (recording != null) {
