@@ -2,8 +2,11 @@
 
 Android-app i Kotlin för videoinspelning med GPS-hastighet, G-kraft, vägminikarta och valbar efterexport med inbränd HUD och digital stabilisering.
 
-Aktuell version: **10.39-ikon** (`versionCode 46`; 10.30 reserverad för bakgrundsfixen)  
-Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för uppgradering på plats)
+Aktuell version: **10.40-play** (`versionCode 47`; 10.30 reserverad för bakgrundsfixen)  
+Application ID: `com.speedcamgps.app` (slutligt Play-paketnamn fr.o.m. v10.40;
+installeras som separat app bredvid gamla testappen
+`com.speedcam.gps.stabilizertest`, inställningar följer inte med.
+Kod-namespace behålls som `com.speedcam.gps`)
 
 ## Funktioner
 
@@ -74,16 +77,19 @@ Application ID: `com.speedcam.gps.stabilizertest` (testidentitet, behållen för
   med HUD förrän de låses eller bufferten stoppas manuellt (v10.32), så
   lång körning bygger ingen exportkö. Manuell REC utan buffert stoppas
   aldrig av ett ryck
-- SpeedCam Pro (v10.35): gratis upp till 1080p, en baklins (+ front)
-  och buffert 2 min. Pro låser upp Max/4K, Alla linser, buffert
-  5 minuter och **bevisklipp** – från ett låst klipp skapas ett paket
-  i `Download/SpeedCamGPS/Bevis/<datum-tid>/` med film, HTML-rapport
+- SpeedCam Pro (v10.35, prenumeration v10.40): gratis upp till
+  1080p, en baklins (+ front) och buffert 2 min. Pro låser upp
+  Max/4K, Alla linser, buffert 5 minuter och **bevisklipp** – från
+  ett låst klipp skapas ett paket i
+  `Download/SpeedCamGPS/Bevis/<datum-tid>/` med film, HTML-rapport
   (GPS start/slut, max-/snittshastighet, G-kraftstopp, ruttbild,
-  SHA-256-kontrollsumma) och telemetri-CSV, redo att dela. Köp och
-  återställning via Google Play Billing är inbyggt; riktig betalning
-  kräver Play Console-produkten `speedcam_pro` – se `docs/PRO.md`.
-  Under utveckling finns en testupplåsning på Pro-skärmen som ska
-  tas bort före publicering
+  SHA-256-kontrollsumma) och telemetri-CSV, redo att dela. Pro är en
+  prenumeration via Google Play Billing: **89 kr/månad** (base plan
+  `monthly`) eller **700 kr/år** (base plan `yearly`, spara 368 kr),
+  produkt `speedcam_pro`. Riktig betalning kräver att
+  prenumerationen skapas i Play Console – se `docs/PRO.md` och
+  `docs/PLAY-CHECKLIST.md`. Testupplåsningen på Pro-skärmen finns
+  bara i debug-build, aldrig i release/AAB
 
 ## Viktigt om export
 
