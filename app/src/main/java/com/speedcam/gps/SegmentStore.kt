@@ -31,6 +31,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                             createdAtMs = item.optLong("created", 0L),
                             locked = item.optBoolean("locked", false),
                             bufferOwned = item.optBoolean("buffer", false),
+                            bufferWindowMs = item.optLong("window", 0L),
                         )
                     )
                 }
@@ -49,6 +50,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                     .put("created", record.createdAtMs)
                     .put("locked", record.locked)
                     .put("buffer", record.bufferOwned)
+                    .put("window", record.bufferWindowMs)
             )
         }
         prefs.edit().putString(KEY, array.toString()).apply()
@@ -68,6 +70,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
         sizeBytes: Long? = null,
         bufferOwned: Boolean = false,
         createdAtMs: Long? = null,
+        bufferWindowMs: Long = 0L,
     ) {
         if (uri == Uri.EMPTY) return
         val size = sizeBytes ?: querySize(uri)
@@ -81,6 +84,8 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                 ?: System.currentTimeMillis(),
             locked = locked || (previous?.locked == true),
             bufferOwned = bufferOwned || (previous?.bufferOwned == true),
+            // Sessionens fönster (v10.38) tappas aldrig vid omregistrering.
+            bufferWindowMs = maxOf(bufferWindowMs, previous?.bufferWindowMs ?: 0L),
         )
         save(updated)
     }
@@ -135,15 +140,19 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
 
     /**
      * Raderar buffertens egna olåsta segment äldre än buffertfönstret
-     * (2 min gratis, 5 min med Pro, v10.35).
+     * (2 min gratis, 5 min med Pro, v10.35). Segmentets eget
+     * sessionsfönster är golv och skyddade uris (väntande export)
+     * rörs aldrig (v10.38).
      * Låsta/manuellt sparade/oregisterade filer rörs aldrig.
      */
     @Synchronized
     fun deleteExpiredBuffer(
         nowMs: Long = System.currentTimeMillis(),
         bufferMs: Long = BufferLogic.BUFFER_MS,
+        protectedUris: Set<String> = emptySet(),
     ): Int {
-        val expired = BufferLogic.expiredBufferUris(records(), nowMs, bufferMs).toSet()
+        val expired = BufferLogic.expiredBufferUris(
+            records(), nowMs, bufferMs, protectedUris).toSet()
         if (expired.isEmpty()) return 0
         var deleted = 0
         for (uri in expired) {
