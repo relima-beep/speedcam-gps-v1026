@@ -196,7 +196,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var incidentCountdown: Runnable? = null
     // Dashcam-session: segment, loop och incidentlås (v10.27).
     private val segmentStore by lazy { SegmentStore(applicationContext) }
-    // SpeedCam Pro (v10.35): köp via Google Play + testupplåsning.
+    // SpeedCam Pro (v10.40): prenumeration via Google Play;
+    // testupplåsning endast i debug-build.
     private val billingManager by lazy {
         BillingManager(applicationContext) { purchased ->
             runOnUiThread {
@@ -2290,13 +2291,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     // ---- SpeedCam Pro (v10.35) ----
 
-    /** Testupplåsning under utveckling; ska döljas/tas bort före Play-publicering. */
+    /**
+     * Testupplåsning under utveckling (v10.40): gäller ENBART i
+     * debug-build. I release/AAB returnerar den alltid false, så Pro
+     * aldrig kan låsas upp gratis där – oavsett sparad inställning.
+     */
     private fun proTestUnlock(): Boolean =
-        videoPrefs().getBoolean("pro_test_unlock", false)
+        ProLogic.testUnlockEffective(
+            videoPrefs().getBoolean("pro_test_unlock", false),
+            BuildConfig.DEBUG,
+        )
 
-    private fun proEntitlement(): ProLogic.Entitlement = ProLogic.Entitlement(
-        purchased = billingManager.isPurchasedCached(),
-        testUnlock = proTestUnlock(),
+    private fun proEntitlement(): ProLogic.Entitlement = ProLogic.entitlement(
+        subscriptionActive = billingManager.isPurchasedCached(),
+        testUnlockPref = videoPrefs().getBoolean("pro_test_unlock", false),
+        debugBuild = BuildConfig.DEBUG,
     )
 
     private fun isPro(): Boolean = proEntitlement().isPro
@@ -2316,16 +2325,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun bufferMinutes(): Int = (bufferMs() / 60_000L).toInt()
 
     /**
-     * Pro-skärmen: vad Pro ger, köp/återställ via Google Play och
-     * testupplåsning för utveckling. Riktig betalning kräver Play-konto
-     * och produkten "speedcam_pro" i Play Console (docs/PRO.md) – fram
-     * till dess säger köpknappen det rakt ut.
+     * Pro-skärmen (v10.40): prenumeration 89 kr/månad eller 700 kr/år
+     * (priser från Google Play när de finns, annars fallback-text),
+     * villkor, återställ köp och hantera-länk. Testupplåsningen visas
+     * bara i debug-build. Riktig betalning kräver Play-konto och
+     * prenumerationen "speedcam_pro" med base plans monthly/yearly i
+     * Play Console (docs/PRO.md) – fram till dess säger köpknappen
+     * det rakt ut.
      */
     private fun showProScreen() {
         val entitlement = proEntitlement()
-        val price = billingManager.formattedPrice
+        val monthlyPrice = billingManager.monthlyPrice
+        val yearlyPrice = billingManager.yearlyPrice
+        val pricesFromPlay = monthlyPrice != null && yearlyPrice != null
+        val monthlyText = monthlyPrice ?: "${ProLogic.MONTHLY_PRICE_SEK} kr"
+        val yearlyText = yearlyPrice ?: "${ProLogic.YEARLY_PRICE_SEK} kr"
         val statusLine = when {
-            entitlement.purchased -> tr("Status: SpeedCam Pro är aktivt (köpt) ✓")
+            entitlement.purchased &&
+                billingManager.isAutoRenewingCached() == false ->
+                tr("Status: SpeedCam Pro-prenumeration aktiv, förnyas inte – gäller till periodens slut ✓")
+            entitlement.purchased ->
+                tr("Status: SpeedCam Pro-prenumeration aktiv ✓")
             entitlement.testUnlock ->
                 tr("Status: Pro upplåst via testupplåsning (utveckling) ✓")
             else -> tr("Status: Gratisversion")
@@ -2343,8 +2363,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 tr("• Buffert 5 minuter (gratis: 2 minuter)") + "\n" +
                 tr("• Bevisklipp: paket med film, rapport, rutt och SHA-256-kontrollsumma från ett låst klipp") + "\n\n" +
                 tr("Gratis ingår som förut: upp till 1080p, en baklins + front, buffert 2 minuter, HUD-inbränning, fokus och fartkameror.") + "\n\n" +
-                (if (price != null) trf("Pris: %s (engångsköp via Google Play).", price)
-                else tr("Pris visas här när Pro-produkten är skapad i Google Play Console.")) +
+                trf("SpeedCam Pro är en prenumeration: %s/månad eller %s/år.", monthlyText, yearlyText) +
+                (if (pricesFromPlay) "" else " " + tr("(Priserna bekräftas i Google Play innan köp.)")) +
+                "\n" +
+                tr("Prenumerationen förnyas automatiskt tills du avslutar den i Google Play. Avsluta när som helst – Pro gäller då till periodens slut.") +
                 if (aboveLimit) {
                     "\n\n" + tr("Dina sparade val ligger över gratisgränsen. De behålls i inställningarna men används på gratisnivå tills Pro aktiveras – då gäller de igen automatiskt.")
                 } else ""
@@ -2356,63 +2378,94 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             text = label
             setOnClickListener { action() }
         }
+        fun subscribe(plan: ProLogic.BillingPlan) {
+            billingManager.launchPurchase(this@MainActivity, plan) { error ->
+                Toast.makeText(this@MainActivity, error, Toast.LENGTH_LONG).show()
+            }
+        }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(info)
             if (!entitlement.purchased) {
                 addView(actionButton(
-                    if (price != null) trf("Köp SpeedCam Pro – %s", price) else tr("Köp SpeedCam Pro")
-                ) {
-                    billingManager.launchPurchase(this@MainActivity) { error ->
-                        Toast.makeText(this@MainActivity, error, Toast.LENGTH_LONG).show()
+                    trf("Prenumerera månadsvis – %s/månad", monthlyText)
+                ) { subscribe(ProLogic.BillingPlan.MONTHLY) })
+                addView(actionButton(
+                    if (pricesFromPlay) {
+                        trf("Prenumerera årsvis – %s/år", yearlyText)
+                    } else {
+                        trf(
+                            "Prenumerera årsvis – %s/år (spara %d kr)",
+                            yearlyText, ProLogic.YEARLY_SAVINGS_SEK,
+                        )
                     }
-                })
-                addView(actionButton(tr("Återställ köp")) {
-                    billingManager.restorePurchases { owned, error ->
-                        runOnUiThread {
-                            when {
-                                owned -> {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        tr("SpeedCam Pro återställt ✓"), Toast.LENGTH_LONG,
-                                    ).show()
-                                    dialog?.dismiss()
-                                    if (recording == null) bindCamera()
-                                }
-                                error != null -> Toast.makeText(
-                                    this@MainActivity, error, Toast.LENGTH_LONG,
-                                ).show()
-                                else -> Toast.makeText(
+                ) { subscribe(ProLogic.BillingPlan.YEARLY) })
+            }
+            addView(actionButton(tr("Återställ köp")) {
+                billingManager.restorePurchases { owned, error ->
+                    runOnUiThread {
+                        when {
+                            owned -> {
+                                Toast.makeText(
                                     this@MainActivity,
-                                    tr("Inget Pro-köp hittades på det här Google-kontot"),
-                                    Toast.LENGTH_LONG,
+                                    tr("SpeedCam Pro återställt ✓"), Toast.LENGTH_LONG,
                                 ).show()
+                                dialog?.dismiss()
+                                if (recording == null) bindCamera()
                             }
+                            error != null -> Toast.makeText(
+                                this@MainActivity, error, Toast.LENGTH_LONG,
+                            ).show()
+                            else -> Toast.makeText(
+                                this@MainActivity,
+                                tr("Inget Pro-köp hittades på det här Google-kontot"),
+                                Toast.LENGTH_LONG,
+                            ).show()
                         }
                     }
+                }
+            })
+            addView(actionButton(tr("Hantera prenumeration i Google Play")) {
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Intent.ACTION_VIEW,
+                            android.net.Uri.parse(
+                                ProLogic.manageSubscriptionUrl(packageName)
+                            ),
+                        )
+                    )
+                }.onFailure {
+                    Toast.makeText(
+                        this@MainActivity,
+                        tr("Kunde inte öppna Google Play"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            })
+            // Utveckling: lås upp allt utan köp så Oleg kan testa Pro i
+            // debug-APK. Knappen finns inte i release/AAB (v10.40).
+            if (BuildConfig.DEBUG) {
+                addView(actionButton(
+                    if (entitlement.testUnlock) {
+                        tr("Stäng av testupplåsning (utveckling)")
+                    } else {
+                        tr("Testupplåsning (utveckling)")
+                    }
+                ) {
+                    val nowOn = !proTestUnlock()
+                    videoPrefs().edit().putBoolean("pro_test_unlock", nowOn).apply()
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (nowOn) tr("Pro testupplåst ✓ (utveckling)")
+                        else tr("Testupplåsning avstängd"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    dialog?.dismiss()
+                    if (recording == null) bindCamera()
+                    setRecordingUi(recording != null)
                 })
             }
-            // Utveckling: lås upp allt utan köp så Oleg kan testa Pro.
-            // Ska tas bort/döljas före publicering på Google Play.
-            addView(actionButton(
-                if (entitlement.testUnlock) {
-                    tr("Stäng av testupplåsning (utveckling)")
-                } else {
-                    tr("Testupplåsning (utveckling)")
-                }
-            ) {
-                val nowOn = !proTestUnlock()
-                videoPrefs().edit().putBoolean("pro_test_unlock", nowOn).apply()
-                Toast.makeText(
-                    this@MainActivity,
-                    if (nowOn) tr("Pro testupplåst ✓ (utveckling)")
-                    else tr("Testupplåsning avstängd"),
-                    Toast.LENGTH_LONG,
-                ).show()
-                dialog?.dismiss()
-                if (recording == null) bindCamera()
-                setRecordingUi(recording != null)
-            })
         }
         val scroll = ScrollView(this).apply { addView(layout) }
         dialog = AlertDialog.Builder(this)
