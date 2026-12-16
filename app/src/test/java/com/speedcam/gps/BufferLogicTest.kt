@@ -197,4 +197,85 @@ class BufferLogicTest {
             BufferLogic.expiredBufferUris(listOf(copy), 100_000L + 3_600_000L).isEmpty()
         )
     }
+
+    // ---- v10.38: städning får inte använda kortare fönster (fynd 5) ----
+
+    @Test fun cleanupNeverUsesShorterWindowThanSession() {
+        // Pro-session med 5-minutersbuffert autostoppas; segmentet är
+        // 4 minuter gammalt. Profilbyte/Pro av ger aktuellt fönster
+        // 2 min – segmentet får ändå inte raderas i efterhand.
+        val now = 1_000_000L
+        val proSegment = SegmentRecord(
+            uri = "pro", sizeBytes = 1_000L, createdAtMs = now - 240_000L,
+            locked = false, bufferOwned = true, bufferWindowMs = 300_000L,
+        )
+        assertTrue(
+            BufferLogic.expiredBufferUris(
+                listOf(proSegment), now, bufferMs = 120_000L).isEmpty())
+        // Efter sessionens eget fönster raderas det som vanligt.
+        assertEquals(
+            listOf("pro"),
+            BufferLogic.expiredBufferUris(
+                listOf(proSegment), now + 61_000L, bufferMs = 120_000L),
+        )
+        // Äldre poster utan eget fönster använder aktuellt fönster.
+        val legacy = record("legacy", now - 240_000L)
+        assertEquals(
+            listOf("legacy"),
+            BufferLogic.expiredBufferUris(
+                listOf(legacy), now, bufferMs = 120_000L),
+        )
+        // Längre aktuellt fönster behåller längre, som förut.
+        val freeSegment = SegmentRecord(
+            uri = "free", sizeBytes = 1_000L, createdAtMs = now - 240_000L,
+            locked = false, bufferOwned = true, bufferWindowMs = 120_000L,
+        )
+        assertTrue(
+            BufferLogic.expiredBufferUris(
+                listOf(freeSegment), now, bufferMs = 300_000L).isEmpty())
+    }
+
+    @Test fun cleanupProtectsSourcesWaitingForExport() {
+        // Källor som köar för/pågår i HUD-export raderas aldrig av
+        // städningen, oavsett fönster.
+        val now = 1_000_000L
+        val queued = record("queued", now - 600_000L)
+        val other = record("other", now - 600_000L)
+        assertEquals(
+            listOf("other"),
+            BufferLogic.expiredBufferUris(
+                listOf(queued, other), now, bufferMs = 120_000L,
+                protectedUris = setOf("queued")),
+        )
+    }
+
+    @Test fun pendingAndCopyInheritSessionWindow() {
+        val now = 1_000_000L
+        val pending = BufferLogic.PendingBufferSegment(
+            uri = "pending", createdAtMs = now - 240_000L,
+            bufferWindowMs = 300_000L,
+        )
+        assertTrue(
+            BufferLogic.pendingExpired(listOf(pending), now, 120_000L).isEmpty())
+        assertEquals(
+            listOf(pending),
+            BufferLogic.pendingExpired(listOf(pending), now + 61_000L, 120_000L),
+        )
+        // Behålls vid sessionsslut inom sessionens fönster.
+        assertEquals(
+            listOf(pending),
+            BufferLogic.pendingToKeepOnSessionStop(listOf(pending), now, 120_000L),
+        )
+        // Exportkopian ärver fönstret: städningen i exportcallbacken
+        // raderar den inte direkt trots kortare aktuellt fönster.
+        val copy = BufferLogic.exportCopyRecord(
+            copyUri = "copy", sizeBytes = 1_000L,
+            sourceCreatedAtMs = now - 240_000L, locked = false,
+            bufferOwned = true, bufferWindowMs = 300_000L,
+        )
+        assertEquals(300_000L, copy.bufferWindowMs)
+        assertTrue(
+            BufferLogic.expiredBufferUris(
+                listOf(copy), now, bufferMs = 120_000L).isEmpty())
+    }
 }
