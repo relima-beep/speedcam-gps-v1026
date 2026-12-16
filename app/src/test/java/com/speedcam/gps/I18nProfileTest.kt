@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 /** Språkval, profiler och startguide (v10.37). */
 class I18nProfileTest {
@@ -228,5 +229,213 @@ class I18nProfileTest {
         assertEquals(2, OnboardingLogic.previousStep(3))
         assertTrue(OnboardingLogic.isLastStep(3))
         assertFalse(OnboardingLogic.isLastStep(2))
+    }
+
+    // ---- v10.38: systemstandard, guard, staged guide ----
+
+    @Test fun systemResolutionIgnoresProcessDefaultLocale() {
+        // Regression (fynd 1): förra explicita valet (arabiska) fick
+        // inte styra Systemstandard via Locale.getDefault(). Källan är
+        // systemets språk, som skickas in explicit.
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar"))
+            assertEquals(
+                AppLanguage.SWEDISH,
+                L10n.resolve(AppLanguage.SYSTEM, "sv"),
+            )
+            assertEquals(
+                AppLanguage.ENGLISH,
+                L10n.resolve(AppLanguage.SYSTEM, "en"),
+            )
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test fun billingCacheAloneStillShowsOnboarding() {
+        // Regression (fynd 4): enbart billing-cache (pro_entitlement
+        // ingår inte i hasExistingData) är inte befintliga data, så
+        // en avbruten första guide kommer tillbaka vid nästa start.
+        val onlyBillingCache = OnboardingLogic.hasExistingData(
+            hasVideoSettings = false,
+            hasCameraSettings = false,
+            hasSegmentIndex = false,
+        )
+        assertFalse(onlyBillingCache)
+        assertTrue(OnboardingLogic.shouldShow(
+            onboardingDone = false, hasExistingData = onlyBillingCache))
+        // Verkliga appdata räknas fortfarande som uppgradering.
+        assertTrue(OnboardingLogic.hasExistingData(true, false, false))
+        assertTrue(OnboardingLogic.hasExistingData(false, true, false))
+        assertTrue(OnboardingLogic.hasExistingData(false, false, true))
+    }
+
+    @Test fun onboardingSettingsComeFromStagedProfile() {
+        val fallback = OnboardingLogic.Settings(
+            lensMode = 0, quality = 1, bufferOn = true, bufferMinutes = 2,
+            autostartDrive = false, cameraWarning = true, speedWarning = true,
+        )
+        val profileSettings = mapOf(
+            "video_settings:lens_mode" to "i:2",
+            "video_settings:buffer_minutes" to "i:5",
+            "video_settings:autostart_drive" to "b:true",
+            "video_settings:camera_warning" to "trasigt",
+        )
+        val settings = OnboardingLogic.settingsFromProfile(profileSettings, fallback)
+        assertEquals(2, settings.lensMode)
+        assertEquals(5, settings.bufferMinutes)
+        assertTrue(settings.autostartDrive)
+        // Saknade/trasiga nycklar faller tillbaka, profilen tillämpas inte.
+        assertEquals(1, settings.quality)
+        assertTrue(settings.bufferOn)
+        assertTrue(settings.cameraWarning)
+        assertEquals(
+            fallback,
+            OnboardingLogic.settingsFromProfile(emptyMap(), fallback),
+        )
+    }
+
+    private fun guardState(
+        recording: Boolean = false,
+        sessionActive: Boolean = false,
+        frontFinalizing: Boolean = false,
+        extraFinalizing: Boolean = false,
+        parkingGuardActive: Boolean = false,
+        pendingExports: Int = 0,
+    ) = ChangeGuardLogic.State(
+        recording, sessionActive, frontFinalizing, extraFinalizing,
+        parkingGuardActive, pendingExports,
+    )
+
+    @Test fun profileSwitchBlockedByRecordingAndFinalizing() {
+        assertEquals(
+            ChangeGuardLogic.Block.NONE,
+            ChangeGuardLogic.profileSwitchBlock(guardState()),
+        )
+        assertEquals(
+            ChangeGuardLogic.Block.RECORDING,
+            ChangeGuardLogic.profileSwitchBlock(guardState(recording = true)),
+        )
+        assertEquals(
+            ChangeGuardLogic.Block.RECORDING,
+            ChangeGuardLogic.profileSwitchBlock(guardState(sessionActive = true)),
+        )
+        // Fynd 6: front-/extralinsfil som fortfarande avslutas.
+        assertEquals(
+            ChangeGuardLogic.Block.FINALIZING,
+            ChangeGuardLogic.profileSwitchBlock(guardState(frontFinalizing = true)),
+        )
+        assertEquals(
+            ChangeGuardLogic.Block.FINALIZING,
+            ChangeGuardLogic.profileSwitchBlock(guardState(extraFinalizing = true)),
+        )
+        // Aktiv vakt/export blockerar inte profilbyte (vakten synkas).
+        assertEquals(
+            ChangeGuardLogic.Block.NONE,
+            ChangeGuardLogic.profileSwitchBlock(
+                guardState(parkingGuardActive = true, pendingExports = 2)),
+        )
+    }
+
+    @Test fun languageAndOnboardingBlockedByGuardAndExport() {
+        // Fynd 2/3/6: språkbyte och startguide återskapar aktiviteten.
+        for (block in listOf(
+            ChangeGuardLogic::languageSwitchBlock,
+            ChangeGuardLogic::onboardingBlock,
+        )) {
+            assertEquals(ChangeGuardLogic.Block.NONE, block(guardState()))
+            assertEquals(
+                ChangeGuardLogic.Block.RECORDING,
+                block(guardState(recording = true)),
+            )
+            assertEquals(
+                ChangeGuardLogic.Block.FINALIZING,
+                block(guardState(frontFinalizing = true)),
+            )
+            assertEquals(
+                ChangeGuardLogic.Block.PARKING_GUARD,
+                block(guardState(parkingGuardActive = true)),
+            )
+            assertEquals(
+                ChangeGuardLogic.Block.EXPORTING,
+                block(guardState(pendingExports = 1)),
+            )
+        }
+    }
+
+    @Test fun deleteActiveProfileBlockedLikeSwitch() {
+        assertEquals(
+            ChangeGuardLogic.Block.FINALIZING,
+            ChangeGuardLogic.deleteProfileBlock(
+                isActive = true, guardState(extraFinalizing = true)),
+        )
+        assertEquals(
+            ChangeGuardLogic.Block.RECORDING,
+            ChangeGuardLogic.deleteProfileBlock(
+                isActive = true, guardState(sessionActive = true)),
+        )
+        // Inaktiv profil rör varken kamera eller inställningar.
+        assertEquals(
+            ChangeGuardLogic.Block.NONE,
+            ChangeGuardLogic.deleteProfileBlock(
+                isActive = false, guardState(recording = true)),
+        )
+    }
+
+    @Test fun guardSyncsOffWhenProfileDisablesParking() {
+        // Fynd 3A: Parkering -> Bil med armerad vakt stänger av vakten.
+        assertEquals(
+            ChangeGuardLogic.GuardAction.STOP_GUARD,
+            ChangeGuardLogic.guardActionAfterProfileApply(
+                parkingModeEnabled = false,
+                parkingGuardActive = true,
+                recordingOrSession = false,
+            ),
+        )
+        // Parkeringsläge på: vakten lämnas orörd (auto-vakt armerar).
+        assertEquals(
+            ChangeGuardLogic.GuardAction.KEEP,
+            ChangeGuardLogic.guardActionAfterProfileApply(true, true, false),
+        )
+        // Ingen vakt aktiv: inget att stänga av.
+        assertEquals(
+            ChangeGuardLogic.GuardAction.KEEP,
+            ChangeGuardLogic.guardActionAfterProfileApply(false, false, false),
+        )
+        // Under inspelning rörs vakten inte av profilbytet.
+        assertEquals(
+            ChangeGuardLogic.GuardAction.KEEP,
+            ChangeGuardLogic.guardActionAfterProfileApply(false, true, true),
+        )
+    }
+
+    @Test fun newV1038StringsExistInAllLanguages() {
+        for (key in listOf(
+            "Stoppa inspelningen först",
+            "Vänta tills inspelningen avslutats helt först",
+            "Stäng av parkeringsvakten först",
+            "Vänta tills videoexporten är klar först",
+            "Ta bort",
+            "Ta bort profilen %s?",
+            "Profilen och dess inställningar tas bort.",
+            "Profilen tas bort och %s blir aktiv profil.",
+            "SpeedCam inspelning och vakt",
+            "Visas medan SpeedCam spelar in eller vaktar",
+        )) {
+            val translations = L10n.translationsFor(key)
+            assertEquals(key, L10n.TRANSLATED.size, translations?.size)
+            assertTrue(key, translations!!.all { it.isNotBlank() })
+            // Platshållare ska stämma i alla språk.
+            val placeholders = key.count { it == '%' }
+            assertTrue(
+                key,
+                translations.all { it.count { c -> c == '%' } == placeholders },
+            )
+        }
+        assertTrue(
+            L10n.format(AppLanguage.ENGLISH, "Ta bort profilen %s?", "Bil")
+                .contains("Bil"),
+        )
     }
 }
