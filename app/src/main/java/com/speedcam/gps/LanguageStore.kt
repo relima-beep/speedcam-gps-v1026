@@ -1,7 +1,7 @@
 package com.speedcam.gps
 
 import android.content.Context
-import java.util.Locale
+import android.content.res.Resources
 
 /**
  * Globala val som aldrig ingår i profiler (v10.37): språk och
@@ -24,9 +24,25 @@ object LanguageStore {
         prefs(context).edit().putString(KEY_LANGUAGE, language.code).apply()
     }
 
+    /**
+     * Telefonens systemspråk (v10.38). Läses alltid från systemets
+     * resurser, aldrig från Locale.getDefault(): aktivitetens
+     * attachBaseContext skriver över processens default-locale med
+     * valt språk, så default-locale kan vara förra explicita valet
+     * (t.ex. arabiska) och "Systemstandard" fastnade då på det.
+     * Aktivitetens egen konfiguration är också överskriven med valt
+     * språk och duger inte som systemkälla.
+     */
+    fun systemLanguageCode(): String? =
+        Resources.getSystem().configuration.locales[0]?.language
+
+    /** Språket "Systemstandard" ger just nu (för etiketter i UI:t). */
+    fun systemDefaultLanguage(): AppLanguage =
+        L10n.resolve(AppLanguage.SYSTEM, systemLanguageCode())
+
     /** Effektivt språk efter systemfallback. */
     fun effective(context: Context): AppLanguage =
-        L10n.resolve(choice(context), Locale.getDefault().language)
+        L10n.resolve(choice(context), systemLanguageCode())
 
     /** Översätter svensk originaltext till effektivt språk. */
     fun tr(context: Context, source: String): String =
