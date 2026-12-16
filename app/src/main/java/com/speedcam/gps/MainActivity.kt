@@ -287,6 +287,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var lastBufferLockEventMs = 0L
     /** Original vars HUD-export pågår just nu (märks i filmlistan). */
     private val exportingSourceUris = mutableSetOf<String>()
+    /**
+     * Dubblettvakt (v10.42): segment som redan hanterats vid avslut.
+     * Ett dubbelt Finalize-event för samma fil får aldrig registrera,
+     * exportera eller spara telemetri en gång till.
+     */
+    private val handledFinalizedUris = LinkedHashSet<String>()
+    /** Dubblettvakt (v10.42): bevisklipp byggs redan – dubbeltryck ger
+     *  inte två paket (två filmkopior med samma namn i Videor-vyn). */
+    private var evidencePackageInProgress = false
     private var sessionTrigger = RecordingTrigger.MANUAL
     private var currentSegmentState: SegmentState? = null
     // Pågående exporter håller foreground service vid liv i bakgrunden.
@@ -2970,6 +2979,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         locked: Boolean,
         outputTagOverride: String? = null,
     ): Boolean {
+        // Dubblettvakt (v10.42): samma fil hanteras bara en gång, även
+        // om Finalize skulle levereras dubbelt för ett segment.
+        if (!handledFinalizedUris.add(sourceUri.toString())) return true
+        if (handledFinalizedUris.size > 1000) {
+            handledFinalizedUris.remove(handledFinalizedUris.first())
+        }
         val segmentCreatedAtMs = System.currentTimeMillis()
         // Sent avslutad front/extralins (v10.34): sessionen kan redan ha
         // slutat, eller buffertfönstret låsts, innan filen avslutades.
@@ -3164,6 +3179,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF, state.trigger)) {
             return false
         }
+        // Dubblettvakt (v10.42): exporterar redan samma original –
+        // köa aldrig en andra HUD-kopia av samma segment. Omförsöket
+        // efter ett misslyckande påverkas inte: callbacken tar bort
+        // URI:n ur mängden innan den köar omförsöket.
+        if (sourceUri.toString() in exportingSourceUris) return true
         // Omförsöket (attempt 1) kör enklast möjliga väg till inbränd HUD:
         // ingen digital stabiliseringsanalys, H.264 i stället för H.265.
         val useHevc = attempt == 0 &&
@@ -3270,8 +3290,73 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val durationMs: Long
     )
 
+    /**
+     * Städar exakta dubbletter i appens egen filmmapp (v10.42): samma
+     * namn + storlek + längd, en post behålls (låst/registrerad/äldst).
+     * Bevisklippskopior i Download/SpeedCamGPS/Bevis rörs aldrig och
+     * låsta filer raderas aldrig – se DuplicateLogic. Körs när
+     * filmlistan öppnas, så gamla dubbletter försvinner av sig själva.
+     */
+    private fun cleanupDuplicateVideos() {
+        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        val rows = mutableListOf<DuplicateLogic.MediaVideoRow>()
+        runCatching {
+            contentResolver.query(
+                collection,
+                arrayOf(
+                    MediaStore.Video.Media._ID,
+                    MediaStore.Video.Media.DISPLAY_NAME,
+                    MediaStore.Video.Media.SIZE,
+                    MediaStore.Video.Media.DURATION,
+                    MediaStore.Video.Media.DATE_ADDED,
+                    MediaStore.Video.Media.RELATIVE_PATH,
+                ),
+                "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?",
+                arrayOf("Movies/SpeedCamGPS%"),
+                null,
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+                val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+                val pathCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.RELATIVE_PATH)
+                while (cursor.moveToNext()) {
+                    val uri = android.content.ContentUris.withAppendedId(
+                        collection, cursor.getLong(idCol))
+                    rows += DuplicateLogic.MediaVideoRow(
+                        uri = uri.toString(),
+                        displayName = cursor.getString(nameCol) ?: continue,
+                        sizeBytes = cursor.getLong(sizeCol),
+                        durationMs = cursor.getLong(durationCol),
+                        dateAddedSeconds = cursor.getLong(dateCol),
+                        relativePath = cursor.getString(pathCol) ?: continue,
+                    )
+                }
+            }
+        }
+        if (rows.size < 2) return
+        val records = segmentStore.records()
+        val toDelete = DuplicateLogic.duplicatesToDelete(
+            rows,
+            registeredUris = records.map { it.uri }.toSet(),
+            lockedUris = records.filter { it.locked }.map { it.uri }.toSet(),
+        )
+        toDelete.forEach { uriString ->
+            val uri = android.net.Uri.parse(uriString)
+            // Export pågår eller väntar för originalet: rör aldrig posten.
+            if (uriString in exportingSourceUris) return@forEach
+            if (deferredBufferExports.any { it.sourceUri.toString() == uriString }) {
+                return@forEach
+            }
+            runCatching { contentResolver.delete(uri, null, null) }
+            segmentStore.remove(uri)
+        }
+    }
+
     /** Refreshes recordings from the app's movie folder whenever the gallery opens. */
     private fun showRecentVideos() {
+        cleanupDuplicateVideos()
         val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         val projection = arrayOf(
             MediaStore.Video.Media._ID,
@@ -3505,10 +3590,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             ).show()
             return
         }
+        // Dubblettvakt (v10.42): paketet kopierar filmen med samma
+        // namn/storlek till Download/SpeedCamGPS/Bevis – ett dubbeltryck
+        // medan kopieringen pågår gav två identiska filmkopior som
+        // filhanterarens Videor-vy visade bredvid originalet.
+        if (evidencePackageInProgress) {
+            Toast.makeText(this, tr("Bevisklipp skapas redan…"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        evidencePackageInProgress = true
         Toast.makeText(this, tr("Skapar bevisklipp…"), Toast.LENGTH_SHORT).show()
         thumbnailExecutor.execute {
             val result = runCatching { buildEvidencePackage(video) }
             runOnUiThread {
+                evidencePackageInProgress = false
                 result.onSuccess { uris ->
                     AlertDialog.Builder(this)
                         .setTitle(tr("Bevisklipp klart ✓"))

@@ -17,7 +17,10 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
     @Synchronized
     fun records(): List<SegmentRecord> {
         val raw = prefs.getString(KEY, null) ?: return emptyList()
-        return runCatching {
+        // Dubblettvakt (v10.42): dubbla poster för samma URI slås ihop
+        // vid läsning så lås/buffertägande aldrig tappas eller räknas
+        // dubbelt i loop-/buffertstädningen.
+        return DuplicateLogic.dedupeRecords(runCatching {
             val array = JSONArray(raw)
             buildList {
                 for (i in 0 until array.length()) {
@@ -36,7 +39,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                     )
                 }
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()))
     }
 
     @Synchronized
