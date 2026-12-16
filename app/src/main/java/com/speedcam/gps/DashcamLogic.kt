@@ -11,6 +11,14 @@ data class SegmentRecord(
     val locked: Boolean,
     /** Sant för dashcam-buffertens egna segment (får raderas efter 2 min). */
     val bufferOwned: Boolean = false,
+    /**
+     * Buffertfönstret sessionen som skapade segmentet startade med
+     * (v10.38), 0 = okänt (äldre poster). Städningen får aldrig
+     * använda ett kortare fönster än segmentets eget: byter användaren
+     * profil eller stänger av Pro efter en 5-minuterssession ska
+     * segmenten inte raderas i efterhand med 2-minutersfönster.
+     */
+    val bufferWindowMs: Long = 0L,
 )
 
 object LoopLogic {
