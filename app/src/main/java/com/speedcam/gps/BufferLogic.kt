@@ -52,11 +52,20 @@ object BufferLogic {
         records: List<SegmentRecord>,
         nowMs: Long,
         bufferMs: Long = BUFFER_MS,
+        protectedUris: Set<String> = emptySet(),
     ): List<String> {
         if (bufferMs <= 0L) return emptyList()
-        val cutoff = nowMs - bufferMs
         return records
-            .filter { it.bufferOwned && !it.locked && it.createdAtMs in 1..cutoff }
+            .filter { record ->
+                // Segmentets eget sessionsfönster gäller som golv
+                // (v10.38): ett kortare aktuellt fönster (profilbyte,
+                // Pro av) raderar aldrig i efterhand. Skyddade uris –
+                // källor som väntar på/pågår i HUD-export – rörs aldrig.
+                val windowMs = maxOf(bufferMs, record.bufferWindowMs)
+                record.bufferOwned && !record.locked &&
+                    record.uri !in protectedUris &&
+                    record.createdAtMs in 1..(nowMs - windowMs)
+            }
             .map { it.uri }
     }
 
@@ -101,6 +110,8 @@ object BufferLogic {
         val uri: String,
         /** Segmentets sluttid – samma tid som registreras i SegmentStore. */
         val createdAtMs: Long,
+        /** Sessionens buffertfönster (v10.38), 0 = okänt. Se [expiredBufferUris]. */
+        val bufferWindowMs: Long = 0L,
     )
 
     /**
@@ -133,8 +144,11 @@ object BufferLogic {
         bufferMs: Long = BUFFER_MS,
     ): List<PendingBufferSegment> {
         if (bufferMs <= 0L) return emptyList()
-        val cutoff = nowMs - bufferMs
-        return pending.filter { it.createdAtMs in 1..cutoff }
+        return pending.filter { segment ->
+            // Samma golv som för registrerade segment (v10.38).
+            val windowMs = maxOf(bufferMs, segment.bufferWindowMs)
+            segment.createdAtMs in 1..(nowMs - windowMs)
+        }
     }
 
     /**
@@ -165,11 +179,16 @@ object BufferLogic {
         sourceCreatedAtMs: Long,
         locked: Boolean,
         bufferOwned: Boolean,
+        bufferWindowMs: Long = 0L,
     ): SegmentRecord = SegmentRecord(
         uri = copyUri,
         sizeBytes = sizeBytes.coerceAtLeast(0L),
         createdAtMs = sourceCreatedAtMs,
         locked = locked,
         bufferOwned = bufferOwned,
+        // Kopian ärver även sessionens fönster (v10.38), annars kan
+        // städningen i exportcallbacken radera den direkt om aktuellt
+        // fönster hunnit bli kortare än sessionens.
+        bufferWindowMs = bufferWindowMs.coerceAtLeast(0L),
     )
 }
