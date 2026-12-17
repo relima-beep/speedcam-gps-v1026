@@ -31,6 +31,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.graphics.Bitmap
+import android.graphics.Rect
+import android.hardware.camera2.params.MeteringRectangle
 import android.graphics.Color
 import android.graphics.Typeface
 import android.util.LruCache
@@ -49,7 +51,6 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.MeteringPoint
-import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.core.ConcurrentCamera
 import androidx.camera.core.UseCaseGroup
@@ -174,6 +175,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val focusState = FocusStateMachine()
     private val focusHandler = Handler(Looper.getMainLooper())
     private var focusInFlight = false
+    private var focusInFlightSinceMs = 0L
+    private var focusGeneration = 0
     private lateinit var focusRing: View
     // Senaste accelerometervärde (v10.41): kraftig rörelse skjuter
     // upp periodisk mittomfokusering så fokus inte jagar i skak/mörker.
@@ -181,6 +184,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var lastAccelAtMs = 0L
     private val focusTicker = object : Runnable {
         override fun run() {
+            // I bakgrunden utan session behövs ingen ticker: den
+            // kontinuerliga AF:n (mittregion) ägs av kameran själv
+            // och inget fokuslås ligger kvar (v10.46). Under
+            // inspelning/vakt fortsätter tickern även med släckt
+            // skärm så lås släpps och återgång till mitten sker.
+            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+                recording == null && !sessionActive && !parkingGuardActive
+            ) return
             val now = SystemClock.elapsedRealtime()
             val shaking = now - lastAccelAtMs < 1_000L && lastAccelMagnitude >= 18f
             applyFocusAction(focusState.tick(now, shaking))
@@ -2053,7 +2064,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         statusText.text = "◎ ${tr(FocusLogic.label(focusState.mode, tapActive = true))}"
         val point = runCatching { previewView.meteringPointFactory.createPoint(x, y) }.getOrNull()
             ?: return
-        startMetering(camera, point, autoCancel = false)
+        // Tryckfokus får låsa AF, men bara i TAP_HOLD_MS: auto-cancel
+        // släpper låset och kontinuerlig AF tar över igen (v10.46).
+        // disableAutoCancel() här låste fokus på ett avstånd för evigt.
+        startMetering(camera, point)
     }
 
     private fun showFocusRing(x: Float, y: Float) {
@@ -2083,7 +2097,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             FocusAction.NONE -> Unit
             FocusAction.FOCUS_CENTER -> focusCenterNow()
             FocusAction.RELEASE_TO_AUTO -> {
-                runCatching { mainCamera?.cameraControl?.cancelFocusAndMetering() }
+                cancelMeteringAll()
                 if (recording == null) {
                     statusText.text = "◎ ${tr(FocusLogic.label(focusState.mode, tapActive = false))}"
                 }
@@ -2092,17 +2106,34 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     /**
-     * Fokuserar huvudlinsen på mitten (AF+AE+AWB, ingen auto-cancel så
-     * punkten ligger kvar) och ger front-/extralinser samma mittpunkt
-     * där det går. Upprepas av tickern var tredje sekund i CENTER-läge,
-     * så bilden aldrig ligger ofokuserad länge.
+     * Återställer kontinuerlig mitt-AF på alla linser (v10.46).
+     *
+     * Rotorsaken till Olegs "samma focus vart man än tittar": den
+     * gamla koden körde FocusMeteringAction med FLAG_AF och
+     * disableAutoCancel() mot mitten var 6:e sekund. Enligt CameraX
+     * låser en sådan åtgärd fokusavståndet och stänger av
+     * kontinuerlig AF tills cancelFocusAndMetering anropas – vilket
+     * aldrig gjordes i CENTER-läge. Kontinuerliga video-AF:n som
+     * sattes via Camera2Interop blev alltså överkörd av låset.
+     *
+     * Nu låser mittläget aldrig AF: åtgärden är att släppa alla
+     * metering-lås så kamerans kontinuerliga video-AF med
+     * mittregion (satt i makeVideoCapture) följer motivet löpande,
+     * även i bakgrunden/släckt skärm där tickern inte kör. Den
+     * periodiska upprepningen är ett skyddsnät som släpper lås
+     * efter tryckfokus/linsbyte, inte själva fokuseringen.
      */
     private fun focusCenterNow() {
-        val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
-        val center = factory.createPoint(FocusLogic.CENTER_X, FocusLogic.CENTER_Y)
-        mainCamera?.let { startMetering(it, center, autoCancel = false) }
-        frontCamera?.let { startMetering(it, center, autoCancel = false) }
-        extraCameras.forEach { startMetering(it, center, autoCancel = false) }
+        cancelMeteringAll()
+        // Synlig indikator: liten ring i mitten när mitt-AF
+        // återställs, så Oleg ser att fokus arbetar. Bara i
+        // förgrunden och när previewn har mått.
+        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+            ::previewView.isInitialized && previewView.width > 0 && previewView.height > 0 &&
+            ::focusRing.isInitialized
+        ) {
+            showFocusRing(previewView.width / 2f, previewView.height / 2f)
+        }
         if (recording == null && focusState.mode == FocusMode.CENTER) {
             // Diskret status bara när inspelningsstatus inte äger raden;
             // uppdatera inte om något annat (t.ex. kamerafel) visas.
@@ -2113,28 +2144,47 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
+    /** Släpper alla metering-lås (huvud/front/extra) utan att krascha. */
+    private fun cancelMeteringAll() {
+        runCatching { mainCamera?.cameraControl?.cancelFocusAndMetering() }
+        runCatching { frontCamera?.cameraControl?.cancelFocusAndMetering() }
+        extraCameras.forEach { camera ->
+            runCatching { camera.cameraControl.cancelFocusAndMetering() }
+        }
+        focusInFlight = false
+        focusGeneration++
+    }
+
     /**
      * Startar en metering-åtgärd utan att någonsin krascha: den kan
      * misslyckas eller avbrytas vid lins-/segmentbyte, och då tar
      * nästa tick (eller nästa bindning) om det. En pågående åtgärd
      * för huvudlinsen hoppas över i stället för att köas.
      */
-    private fun startMetering(camera: Camera, point: MeteringPoint, autoCancel: Boolean) {
+    private fun startMetering(camera: Camera, point: MeteringPoint) {
         val isMain = camera === mainCamera
-        if (isMain && focusInFlight) return
+        val now = SystemClock.elapsedRealtime()
+        // En pågående åtgärd för huvudlinsen hoppas över – men aldrig
+        // längre än 3 s: om framtiden aldrig slutförs (sett på vissa
+        // HAL:ar vid samtidig dubbelkamera) får den inte blockera
+        // fokus för resten av sessionen (v10.46).
+        if (isMain && focusInFlight && now - focusInFlightSinceMs < 3_000L) return
         val action = FocusMeteringAction.Builder(
             point,
             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or
                 FocusMeteringAction.FLAG_AWB,
-        ).apply {
-            if (autoCancel) setAutoCancelDuration(FocusLogic.TAP_HOLD_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-            else disableAutoCancel()
-        }.build()
+        ).setAutoCancelDuration(
+            FocusLogic.TAP_HOLD_MS, java.util.concurrent.TimeUnit.MILLISECONDS,
+        ).build()
         runCatching {
             val future = camera.cameraControl.startFocusAndMetering(action)
             if (isMain) {
                 focusInFlight = true
-                future.addListener({ focusInFlight = false }, ContextCompat.getMainExecutor(this))
+                focusInFlightSinceMs = now
+                val generation = ++focusGeneration
+                future.addListener({
+                    if (generation == focusGeneration) focusInFlight = false
+                }, ContextCompat.getMainExecutor(this))
             }
         }.onFailure { if (isMain) focusInFlight = false }
     }
@@ -2144,6 +2194,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         focusState.setMode(focusMode())
         focusState.onCameraBound()
         focusInFlight = false
+        focusGeneration++
         focusHandler.removeCallbacks(focusTicker)
         focusHandler.post(focusTicker)
     }
@@ -2327,6 +2378,36 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (afMode != null) {
             previewInterop.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
             videoInterop.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+            // v10.46: kontinuerlig AF ska mäta i mitten (Olegs krav),
+            // inte på hela bilden. Sätt AF-regionen till mittre 20 %
+            // av sensorns aktiva yta där linsen stöder regioner.
+            // I AUTO-läge lämnas regionen till kameran. Frontlinser
+            // med fast fokus rapporterar 0 regioner och hoppas över.
+            if (focusMode() == FocusMode.CENTER) {
+                val maxAfRegions = camera2Info.getCameraCharacteristic(
+                    CameraCharacteristics.CONTROL_MAX_REGIONS_AF
+                ) ?: 0
+                val activeArray = camera2Info.getCameraCharacteristic(
+                    CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE
+                )
+                if (maxAfRegions > 0 && activeArray != null) {
+                    val bounds = FocusLogic.centerRegionBounds(
+                        activeArray.width(), activeArray.height())
+                    val region = MeteringRectangle(
+                        Rect(
+                            activeArray.left + bounds[0],
+                            activeArray.top + bounds[1],
+                            activeArray.left + bounds[2],
+                            activeArray.top + bounds[3],
+                        ),
+                        MeteringRectangle.METERING_WEIGHT_MAX,
+                    )
+                    previewInterop.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    videoInterop.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                }
+            }
         }
         return previewBuilder.build() to videoBuilder.build()
     }
@@ -2851,7 +2932,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         runCatching { mainPreviewUseCase?.surfaceProvider = null }
         runCatching { frontPreviewUseCase?.surfaceProvider = null }
         gpsStatusHandler.removeCallbacks(gpsStatusTicker)
-        focusHandler.removeCallbacks(focusTicker)
+        // Fokustickern fortsätter under inspelning/vakt (v10.46) så
+        // trycklås släpps och mitt-AF återställs även med släckt
+        // skärm; den stannar själv när sessionen är slut. Utan
+        // session tas den bort direkt. Kontinuerlig AF i sig ägs
+        // av kameran och behöver ingen ticker.
+        if (recording == null && !sessionActive && !parkingGuardActive) {
+            focusHandler.removeCallbacks(focusTicker)
+        }
         // GPS i bakgrunden bara vid inspelning eller aktiv vakt/autostart.
         if (recording == null && !parkingGuardActive && !guardFeaturesEnabled()) {
             locationClient.removeLocationUpdates(callback)

@@ -117,4 +117,52 @@ class FocusLogicTest {
         assertEquals(FocusAction.FOCUS_CENTER,
             focus.tick(1_000L + FocusLogic.REFOCUS_INTERVAL_MS + 2_500L, shaking = false))
     }
+
+    @Test
+    fun `konstant skakning skjuter upp högst max tid sedan omfokuseras ändå`() {
+        val focus = FocusStateMachine()
+        assertEquals(FocusAction.FOCUS_CENTER, focus.tick(0L))
+        val due = FocusLogic.REFOCUS_INTERVAL_MS
+        // Skakar konstant från förfallodatumet: uppskjutet...
+        assertEquals(FocusAction.NONE, focus.tick(due, shaking = true))
+        assertEquals(FocusAction.NONE,
+            focus.tick(due + FocusLogic.MAX_SHAKE_POSTPONE_MS - 1, shaking = true))
+        // ...men efter max uppskjutning görs åtgärden trots skak (v10.46),
+        // annars fastnar fokus vid konstant vibration.
+        assertEquals(FocusAction.FOCUS_CENTER,
+            focus.tick(due + FocusLogic.MAX_SHAKE_POSTPONE_MS, shaking = true))
+    }
+
+    @Test
+    fun `tryckfokus återgår till mitten trots konstant skakning efter max tid`() {
+        val focus = FocusStateMachine()
+        assertEquals(FocusAction.FOCUS_CENTER, focus.tick(0L))
+        focus.onTap(0.2f, 0.2f, nowMs = 1_000L)
+        val expiry = 1_000L + FocusLogic.TAP_HOLD_MS
+        assertEquals(FocusAction.NONE, focus.tick(expiry, shaking = true))
+        assertEquals(FocusAction.NONE,
+            focus.tick(expiry + FocusLogic.MAX_SHAKE_POSTPONE_MS - 1, shaking = true))
+        assertEquals(FocusAction.FOCUS_CENTER,
+            focus.tick(expiry + FocusLogic.MAX_SHAKE_POSTPONE_MS, shaking = true))
+        assertFalse(focus.tapActiveAt(expiry + FocusLogic.MAX_SHAKE_POSTPONE_MS))
+    }
+
+    @Test
+    fun `mittregionen är centrerad tjugo procent och alltid giltig`() {
+        val bounds = FocusLogic.centerRegionBounds(4000, 3000)
+        assertEquals(1600, bounds[0])
+        assertEquals(1200, bounds[1])
+        assertEquals(2400, bounds[2])
+        assertEquals(1800, bounds[3])
+        // Små/ogiltiga mått ger minst 1x1 inom ytan, aldrig krasch.
+        val tiny = FocusLogic.centerRegionBounds(0, -5)
+        assertTrue(tiny[2] > tiny[0])
+        assertTrue(tiny[3] > tiny[1])
+        val odd = FocusLogic.centerRegionBounds(4032, 3024)
+        assertTrue(odd[0] >= 0 && odd[2] <= 4032)
+        assertTrue(odd[1] >= 0 && odd[3] <= 3024)
+        // Centrerad: marginalerna skiljer högst 1 px.
+        assertTrue(kotlin.math.abs(odd[0] - (4032 - odd[2])) <= 1)
+        assertTrue(kotlin.math.abs(odd[1] - (3024 - odd[3])) <= 1)
+    }
 }

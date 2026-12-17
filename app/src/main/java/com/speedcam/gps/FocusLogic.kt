@@ -5,10 +5,18 @@ package com.speedcam.gps
  *
  * Problemet Oleg beskrev: bilden kunde vara ofokuserad väldigt länge.
  * Lösningen är två delar:
- * 1. Kontinuerlig autofokus på mitten av bilden – en metering-åtgärd
- *    mot mittpunkten som upprepas med jämna mellanrum, så fokus aldrig
- *    fastnar på fel avstånd. (I MainActivity kombineras det med
- *    kamerans kontinuerliga video-AF där linsen stöder det.)
+ * 1. Kontinuerlig autofokus på mitten av bilden – kamerans
+ *    kontinuerliga video-AF (CONTROL_AF_MODE_CONTINUOUS_VIDEO) med
+ *    AF-region i mitten, satt via Camera2Interop i MainActivity.
+ *    VIKTIGT (v10.46): en FocusMeteringAction med FLAG_AF låser
+ *    fokusavståndet och stänger av kontinuerlig AF tills den
+ *    avbryts (CameraX-dokumentationen). Tidigare kod körde en sådan
+ *    åtgärd mot mitten med disableAutoCancel() var 6:e sekund –
+ *    resultatet på Olegs S23+ var exakt det dokumentationen säger:
+ *    fokus fastnade på ett avstånd ("samma focus vart man än
+ *    tittar"). Mittläget ska därför ALDRIG låsa AF; periodisk
+ *    åtgärd är bara att släppa eventuella lås
+ *    (cancelFocusAndMetering) så kontinuerlig AF äger fokus.
  * 2. Tryck på förhandsvisningen sätter fokus där användaren trycker;
  *    efter [FocusLogic.TAP_HOLD_MS] utan nytt tryck återgår fokus
  *    automatiskt till mitten (eller till kamerans vanliga auto i
@@ -60,6 +68,32 @@ object FocusLogic {
     /** Så länge ett tryckfokus gäller innan fokus återgår till mitten. */
     const val TAP_HOLD_MS = 5_000L
 
+    /**
+     * Max tid kraftig rörelse får skjuta upp en omfokusering/återgång
+     * till mitten (v10.46). Före detta kunde konstant skakning
+     * (sparkcykel, gång, bilvibrationer över tröskeln) skjuta upp
+     * för evigt, så fokus aldrig återställdes.
+     */
+    const val MAX_SHAKE_POSTPONE_MS = 12_000L
+
+    /** AF-regionens storlek som andel av sensorns aktiva yta. */
+    const val CENTER_REGION_FRACTION = 0.2f
+
+    /**
+     * Mittregionens gränser [left, top, right, bottom] i en yta om
+     * [width]×[height] (sensorns aktiva array). Minst 1×1 px, alltid
+     * inom ytan; ogiltiga mått ger hela ytan klämd till minst 1×1.
+     */
+    fun centerRegionBounds(width: Int, height: Int): IntArray {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val regionW = (w * CENTER_REGION_FRACTION).toInt().coerceIn(1, w)
+        val regionH = (h * CENTER_REGION_FRACTION).toInt().coerceIn(1, h)
+        val left = (w - regionW) / 2
+        val top = (h - regionH) / 2
+        return intArrayOf(left, top, left + regionW, top + regionH)
+    }
+
     /** Klämmer en tryckkoordinat till 0..1; NaN/oändligt blir mitten. */
     fun clampCoordinate(value: Float): Float =
         if (value.isNaN() || value.isInfinite()) CENTER_X else value.coerceIn(0f, 1f)
@@ -89,18 +123,31 @@ class FocusStateMachine(mode: FocusMode = FocusMode.CENTER) {
 
     private var tapAtMs: Long? = null
     private var lastCenterFocusMs: Long? = null
+    private var shakePostponedSinceMs: Long? = null
+
+    /** Sant om skakning fortfarande får skjuta upp vid [nowMs]. */
+    private fun shakeMayPostpone(nowMs: Long): Boolean {
+        val since = shakePostponedSinceMs
+        if (since == null) {
+            shakePostponedSinceMs = nowMs
+            return true
+        }
+        return nowMs - since < FocusLogic.MAX_SHAKE_POSTPONE_MS
+    }
 
     /** Byter läge; tryckfokus släpps och mittfokus tvingas fram direkt. */
     fun setMode(newMode: FocusMode) {
         mode = newMode
         tapAtMs = null
         lastCenterFocusMs = null
+        shakePostponedSinceMs = null
     }
 
     /** Ny kamera bunden (start/linsbyte): fokusera om direkt. */
     fun onCameraBound() {
         tapAtMs = null
         lastCenterFocusMs = null
+        shakePostponedSinceMs = null
     }
 
     /** Användaren tryckte på förhandsvisningen (normaliserat 0..1). */
@@ -108,6 +155,7 @@ class FocusStateMachine(mode: FocusMode = FocusMode.CENTER) {
         tapX = FocusLogic.clampCoordinate(x)
         tapY = FocusLogic.clampCoordinate(y)
         tapAtMs = nowMs
+        shakePostponedSinceMs = null
     }
 
     /** Sant medan ett tryckfokus fortfarande gäller vid [nowMs]. */
@@ -129,10 +177,15 @@ class FocusStateMachine(mode: FocusMode = FocusMode.CENTER) {
         if (tapAt != null) {
             if (nowMs - tapAt < FocusLogic.TAP_HOLD_MS) return FocusAction.NONE
             // Tryckfokus har gått ut men telefonen skakar kraftigt:
-            // vänta med omfokusering tills det lugnat sig (v10.41).
-            if (shaking && mode == FocusMode.CENTER) return FocusAction.NONE
+            // vänta med återgången tills det lugnat sig (v10.41) –
+            // men högst MAX_SHAKE_POSTPONE_MS (v10.46), annars kan
+            // konstant vibration låsa kvar tryckfokus för evigt.
+            if (shaking && mode == FocusMode.CENTER && shakeMayPostpone(nowMs)) {
+                return FocusAction.NONE
+            }
             // Tryckfokus har gått ut.
             tapAtMs = null
+            shakePostponedSinceMs = null
             return if (mode == FocusMode.CENTER) {
                 lastCenterFocusMs = nowMs
                 FocusAction.FOCUS_CENTER
@@ -143,11 +196,19 @@ class FocusStateMachine(mode: FocusMode = FocusMode.CENTER) {
         if (mode == FocusMode.AUTO) return FocusAction.NONE
         // Kraftig rörelse: skjut upp periodisk omfokusering, den ger
         // bara fokusjakt i skak/mörker (v10.41). Första fokuseringen
-        // efter bindning/lägesbyte görs alltid.
-        if (shaking && lastCenterFocusMs != null) return FocusAction.NONE
+        // efter bindning/lägesbyte görs alltid. Uppskjutningen är
+        // tidsbegränsad (v10.46): efter MAX_SHAKE_POSTPONE_MS görs
+        // åtgärden ändå, så fokus aldrig fastnar vid konstant skak.
+        val lastFocus = lastCenterFocusMs
+        if (shaking && lastFocus != null &&
+            nowMs - lastFocus >= FocusLogic.REFOCUS_INTERVAL_MS &&
+            shakeMayPostpone(nowMs)
+        ) return FocusAction.NONE
+        if (!shaking) shakePostponedSinceMs = null
         val last = lastCenterFocusMs
         if (last == null || nowMs - last >= FocusLogic.REFOCUS_INTERVAL_MS) {
             lastCenterFocusMs = nowMs
+            shakePostponedSinceMs = null
             return FocusAction.FOCUS_CENTER
         }
         return FocusAction.NONE
