@@ -36,6 +36,7 @@ class StabilizedVideoExporter(private val context: Context) {
                            val triggerLabel: String, val startedWallMs: Long,
                            val outputTag: String,
                            val pipUri: Uri?,
+                           val pipRetried: Boolean = false,
                            val result: (Uri?, String) -> Unit)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -85,18 +86,27 @@ class StabilizedVideoExporter(private val context: Context) {
                     try {
                         val edited = EditedMediaItem.Builder(MediaItem.fromUri(job.uri))
                             .setEffects(Effects(emptyList(), videoEffects)).build()
-                        // Bild-i-bild (v10.43): frontfilmen som overlay
-                        // uppe till höger på bakfilmens HUD-export.
-                        // Frontsekvensen är ljudlös (ljudet kommer från
-                        // bakfilmen) och originalen behålls separat.
-                        val composition = job.pipUri?.let { pip ->
-                            val frontItem = EditedMediaItem.Builder(MediaItem.fromUri(pip))
-                                .setRemoveAudio(true).build()
-                            Composition.Builder(
-                                EditedMediaItemSequence(listOf(frontItem)),
-                                EditedMediaItemSequence(listOf(edited)),
-                            ).setVideoCompositorSettings(pipCompositorSettings()).build()
-                        }
+                        // Bild-i-bild (v10.43, fixad v10.44): frontfilmen
+                        // som liten overlay uppe till höger på bakfilmens
+                        // HUD-export. Bakfilmen är sekvens 0 – komposi-
+                        // tionens primära sekvens med ljud+video som styr
+                        // utdatastorlek/längd – och fronten sekvens 1,
+                        // enbart video utan ljud. I v10.43 låg fronten
+                        // först (ljudlöst) och baken sist, båda med de
+                        // gamla listkonstruktörerna som deklarerar
+                        // ljud+video för båda sekvenserna; på telefonen
+                        // blev EDITED-filmen då bara frontkameran.
+                        // Originalen behålls separat som förut.
+                        val composition = job.pipUri
+                            ?.takeIf { it != job.uri }
+                            ?.let { pip ->
+                                val frontItem = EditedMediaItem.Builder(MediaItem.fromUri(pip))
+                                    .setRemoveAudio(true).build()
+                                Composition.Builder(
+                                    EditedMediaItemSequence.withAudioAndVideoFrom(listOf(edited)),
+                                    EditedMediaItemSequence.withVideoFrom(listOf(frontItem)),
+                                ).setVideoCompositorSettings(pipCompositorSettings()).build()
+                            }
                         val bitrate = if (job.useHevc) 3_500_000 else 5_500_000
                         val encoder = DefaultEncoderFactory.Builder(context)
                             .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(bitrate).build())
@@ -123,12 +133,21 @@ class StabilizedVideoExporter(private val context: Context) {
                                 }
                             }
                             override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                                temp.delete(); finish(job, null, LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar"))
+                                temp.delete()
+                                // PiP-fel får aldrig ge en film med bara
+                                // fronten eller ingen HUD-kopia: kör om
+                                // samma jobb en gång utan PiP (v10.44).
+                                if (!retryWithoutPip(job)) {
+                                    finish(job, null, LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar"))
+                                }
                             }
                         }).build()
                         if (composition != null) transformer!!.start(composition, temp.absolutePath) else transformer!!.start(edited, temp.absolutePath)
                     } catch (e: Exception) {
-                        temp.delete(); finish(job, null, LanguageStore.tr(context, "Export kunde inte starta; originalet finns kvar"))
+                        temp.delete()
+                        if (!retryWithoutPip(job)) {
+                            finish(job, null, LanguageStore.tr(context, "Export kunde inte starta; originalet finns kvar"))
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -137,26 +156,72 @@ class StabilizedVideoExporter(private val context: Context) {
         }
     }
     /**
-     * PiP-layout: sekvens 0 = front (overlay, ~30 % bredd, uppe till
-     * höger med marginal), sekvens 1 = bak (bakgrund, full bild).
-     * Utdatastorleken är bakfilmens. Ankare i NDC (-1..1).
+     * Kör om ett misslyckat PiP-jobb en gång utan PiP, först i kön.
+     * Returnerar false om jobbet redan saknar PiP eller redan körts
+     * om – då rapporteras felet som förut. Resultatscallbacken
+     * anropas först när omförsöket är klart.
+     */
+    private fun retryWithoutPip(job: Job): Boolean {
+        if (job.pipUri == null || job.pipRetried) return false
+        queue.addFirst(job.copy(pipUri = null, pipRetried = true))
+        transformer = null
+        running = false
+        next()
+        return true
+    }
+
+    /**
+     * PiP-layout (v10.44): sekvens [PipLogic.BACK_SEQUENCE_INDEX] = bak
+     * (primär, full bild, skala 1), sekvens
+     * [PipLogic.FRONT_SEQUENCE_INDEX] = front (overlay ~30 % bredd
+     * uppe till höger med marginal, aspekt bevarad). Utdatastorleken
+     * är bakfilmens (inputSizes[0] – baken är första sekvensen).
+     * Skala/ankare räknas av [PipLogic.compositorGeometry] ur de
+     * verkliga inmatningsmåtten som getOutputSize får; anropas
+     * getOverlaySettings före det används en fast 30 %-fallback.
      */
     private fun pipCompositorSettings(): VideoCompositorSettings =
         object : VideoCompositorSettings {
+            private var backSize: Size? = null
+            private var frontSize: Size? = null
+
             // Media3 1.6.1: Size är androidx.media3.common.util.Size,
             // inte android.util.Size (Actions #166).
-            override fun getOutputSize(inputSizes: MutableList<Size>): Size =
-                inputSizes.getOrElse(1) { inputSizes.first() }
+            override fun getOutputSize(inputSizes: MutableList<Size>): Size {
+                backSize = inputSizes.getOrNull(PipLogic.BACK_SEQUENCE_INDEX)
+                frontSize = inputSizes.getOrNull(PipLogic.FRONT_SEQUENCE_INDEX)
+                return backSize ?: inputSizes.first()
+            }
 
             override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings =
-                if (inputId == 0) {
-                    StaticOverlaySettings.Builder()
-                        .setScale(0.30f, 0.30f)
-                        .setOverlayFrameAnchor(1f, 1f)
-                        .setBackgroundFrameAnchor(0.94f, 0.94f)
-                        .build()
+                if (inputId == PipLogic.FRONT_SEQUENCE_INDEX) {
+                    val geometry = backSize?.let { back ->
+                        PipLogic.compositorGeometry(
+                            back.width, back.height,
+                            frontSize?.width ?: 0, frontSize?.height ?: 0,
+                        )
+                    }
+                    if (geometry != null) {
+                        StaticOverlaySettings.Builder()
+                            .setScale(geometry.frontScaleX, geometry.frontScaleY)
+                            .setOverlayFrameAnchor(0f, 0f)
+                            .setBackgroundFrameAnchor(geometry.frontAnchorX, geometry.frontAnchorY)
+                            .build()
+                    } else {
+                        StaticOverlaySettings.Builder()
+                            .setScale(0.30f, 0.30f)
+                            .setOverlayFrameAnchor(1f, 1f)
+                            .setBackgroundFrameAnchor(0.94f, 0.94f)
+                            .build()
+                    }
                 } else {
-                    StaticOverlaySettings.Builder().build()
+                    // Bakfilmen: full bild, uttryckligen skala 1 och
+                    // centrerade ankare – aldrig nedskalad eller flyttad.
+                    StaticOverlaySettings.Builder()
+                        .setScale(1f, 1f)
+                        .setOverlayFrameAnchor(0f, 0f)
+                        .setBackgroundFrameAnchor(0f, 0f)
+                        .build()
                 }
         }
 

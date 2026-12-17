@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Bild-i-bild v10.43: layout, parning och tidsförskjutning. */
+/** Bild-i-bild v10.43/v10.44: layout, kompositörgeometri, parning, tid. */
 class PipLogicTest {
 
     private fun timing(id: String, startMs: Long, durationMs: Long) =
@@ -117,6 +117,69 @@ class PipLogicTest {
         val rect = PipLogic.layout(1920, 1080, frontAspectRatio = 2.5, widthFraction = 0.9)!!
         assertTrue(rect.cornerRadiusPx <= minOf(rect.width, rect.height) / 2)
         assertTrue(rect.cornerRadiusPx > 0)
+    }
+
+    // ---------- Kompositörgeometri (v10.44-pipfix) ----------
+
+    @Test
+    fun `sekvensordning - baken ar primar sekvens 0, fronten overlay 1`() {
+        // Regression v10.43: fronten låg först och bakfilmen syntes
+        // inte alls i EDITED-filmen på telefonen.
+        assertEquals(0, PipLogic.BACK_SEQUENCE_INDEX)
+        assertEquals(1, PipLogic.FRONT_SEQUENCE_INDEX)
+    }
+
+    @Test
+    fun `kompositor - utdata ar bakfilmens storlek, front 30 procent uppe hoger`() {
+        val g = PipLogic.compositorGeometry(1920, 1080, 1920, 1080)!!
+        assertEquals(1920, g.outputWidth)
+        assertEquals(1080, g.outputHeight)
+        assertEquals(576, g.rect.width)
+        assertEquals(324, g.rect.height)
+        assertEquals(0.30f, g.frontScaleX, 0.001f)
+        assertEquals(0.30f, g.frontScaleY, 0.001f)
+        // Uppe till höger med marginal, aldrig full bild.
+        assertEquals(g.rect.marginPx, g.rect.top)
+        assertEquals(1920 - g.rect.marginPx, g.rect.right)
+        assertTrue(g.rect.width < g.outputWidth / 2)
+        assertTrue(g.frontAnchorX > 0.6f)
+        assertTrue(g.frontAnchorY > 0.6f)
+    }
+
+    @Test
+    fun `kompositor staende bakfilm - fronten liten ruta, baken styr utdata`() {
+        // Olegs fall: stående inspelning, front och bak samma mått.
+        val g = PipLogic.compositorGeometry(1080, 1920, 1080, 1920)!!
+        assertEquals(1080, g.outputWidth)
+        assertEquals(1920, g.outputHeight)
+        assertEquals(324, g.rect.width)
+        assertEquals(0.30f, g.frontScaleX, 0.001f)
+        assertTrue(g.rect.height <= (1920 * PipLogic.MAX_HEIGHT_FRACTION).toInt())
+        assertEquals(g.rect.marginPx, g.rect.top)
+        assertEquals(1080 - g.rect.marginPx, g.rect.right)
+        assertTrue(g.frontAnchorX > 0.5f)
+        assertTrue(g.frontAnchorY > 0.5f)
+    }
+
+    @Test
+    fun `kompositor - mindre frontfilm andrar inte utdata eller rutbredd`() {
+        val g = PipLogic.compositorGeometry(1920, 1080, 1280, 720)!!
+        assertEquals(1920, g.outputWidth)
+        assertEquals(1080, g.outputHeight)
+        assertEquals(576, g.rect.width)
+        assertEquals(324, g.rect.height)
+        // Aspekten bevaras: rutans bredd/höjd = frontens 16:9.
+        assertEquals(16.0 / 9.0, g.rect.width.toDouble() / g.rect.height, 0.02)
+    }
+
+    @Test
+    fun `kompositor - ogiltiga bakmatt ger null, ogiltig front ger 16-9`() {
+        assertNull(PipLogic.compositorGeometry(0, 1080, 1920, 1080))
+        assertNull(PipLogic.compositorGeometry(1920, 0, 1920, 1080))
+        assertNull(PipLogic.compositorGeometry(-1920, 1080, 1920, 1080))
+        val g = PipLogic.compositorGeometry(1920, 1080, 0, 0)!!
+        assertEquals(576, g.rect.width)
+        assertEquals(324, g.rect.height)
     }
 
     // ---------- Parning ----------

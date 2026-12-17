@@ -179,6 +179,77 @@ object PipLogic {
 
     private fun evenDown(value: Int): Int = if (value % 2 == 0) value else value - 1
 
+    // ---------- Kompositörgeometri (v10.44-pipfix) ----------
+
+    /**
+     * Sekvensordning i Media3-kompositionen. Bakfilmen MÅSTE vara
+     * sekvens 0: den är kompositionens primära sekvens (ljud + video,
+     * styr utdatastorlek och längd). Frontfilmen är sekvens 1, en
+     * ljudlös video-overlay ovanpå. I v10.43 låg fronten först med
+     * borttaget ljud och baken som andra sekvens med de gamla
+     * listkonstruktörerna (båda deklarerade ljud+video) – på Olegs
+     * telefon blev resultatet en EDITED-film där bara frontkameran
+     * syntes och bakfilmen saknades helt.
+     */
+    const val BACK_SEQUENCE_INDEX = 0
+    const val FRONT_SEQUENCE_INDEX = 1
+
+    /** PiP-rutans bredd som andel av bakfilmens bredd i exporten. */
+    const val EXPORT_WIDTH_FRACTION = 0.30
+
+    /**
+     * Färdig geometri för Media3:s VideoCompositorSettings:
+     * utdatastorleken är alltid bakfilmens, fronten skalas till
+     * [rect] (~30 % bredd, aspekt bevarad) uppe till höger.
+     * [frontScaleX]/[frontScaleY] är rutans storlek som andel av
+     * utdata­ramen (StaticOverlaySettings.setScale) och
+     * [frontAnchorX]/[frontAnchorY] rutans mitt i NDC (-1..1, y uppåt)
+     * för setBackgroundFrameAnchor med overlayFrameAnchor (0, 0).
+     */
+    data class CompositorGeometry(
+        val outputWidth: Int,
+        val outputHeight: Int,
+        val rect: PipRect,
+        val frontScaleX: Float,
+        val frontScaleY: Float,
+        val frontAnchorX: Float,
+        val frontAnchorY: Float,
+    )
+
+    /**
+     * Beräknar kompositörgeometrin ur bak- och frontfilmens mått.
+     * Ogiltiga bakmått ger null (ingen PiP – exportera bakfilmen
+     * ensam). Ogiltiga frontmått ger 16:9-antagande via [layout].
+     */
+    fun compositorGeometry(
+        backWidth: Int,
+        backHeight: Int,
+        frontWidth: Int,
+        frontHeight: Int,
+    ): CompositorGeometry? {
+        if (backWidth <= 0 || backHeight <= 0) return null
+        val frontAspect = if (frontWidth > 0 && frontHeight > 0) {
+            frontWidth.toDouble() / frontHeight
+        } else {
+            null
+        }
+        val rect = layout(
+            backWidth, backHeight,
+            corner = PipCorner.TOP_RIGHT,
+            frontAspectRatio = frontAspect,
+            widthFraction = EXPORT_WIDTH_FRACTION,
+        ) ?: return null
+        return CompositorGeometry(
+            outputWidth = backWidth,
+            outputHeight = backHeight,
+            rect = rect,
+            frontScaleX = rect.width.toFloat() / backWidth,
+            frontScaleY = rect.height.toFloat() / backHeight,
+            frontAnchorX = rect.centerAnchorX(backWidth),
+            frontAnchorY = rect.centerAnchorY(backHeight),
+        )
+    }
+
     /**
      * Ett segments tidsfönster. [id] är anroparens nyckel, lämpligen
      * filmens URI-sträng. [startMs] är väggklocka (samma klocka för
