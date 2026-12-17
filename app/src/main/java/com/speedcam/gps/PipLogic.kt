@@ -442,13 +442,42 @@ object PipLogic {
      * till export utan PiP. Fallbacken får aldrig vara tyst (v10.45):
      * orsaken visas i appen så den kan rapporteras från telefonen.
      */
-    fun failureReason(errorCode: Int?, message: String?, causeClass: String?): String {
+    fun failureReason(
+        errorCode: Int?,
+        message: String?,
+        causeClass: String?,
+        causeMessage: String? = null,
+    ): String {
         val parts = mutableListOf<String>()
         if (errorCode != null) parts += "kod $errorCode"
-        val clean = message?.replace(Regex("\\s+"), " ")?.trim()?.take(160)
+        val clean = message?.replace(Regex("\\s+"), " ")?.trim()?.take(120)
         if (!clean.isNullOrBlank()) parts += clean
-        else if (!causeClass.isNullOrBlank()) parts += causeClass.substringAfterLast('.')
+        // Underliggande orsak (v10.48): Media3:s ExportException bär
+        // ofta bara "Asset loader error" som meddelande medan den
+        // verkliga orsaken (t.ex. IllegalStateException med text)
+        // ligger i cause-kedjan. Utan den säger felbilden ingenting.
+        val causeClean = causeMessage?.replace(Regex("\\s+"), " ")?.trim()?.take(200)
+        val causeName = causeClass?.substringAfterLast('.')?.takeIf { it.isNotBlank() }
+        when {
+            !causeClean.isNullOrBlank() && causeName != null ->
+                parts += "orsak: $causeName: $causeClean"
+            !causeClean.isNullOrBlank() -> parts += "orsak: $causeClean"
+            clean.isNullOrBlank() && causeName != null -> parts += causeName
+        }
         return parts.joinToString(": ").ifBlank { "okänt fel" }
+    }
+
+    /**
+     * Frontfilmens klippslut i kompositionen (v10.48): fronten får
+     * aldrig vara längre än bakfilmen (Olegs test: bak 27 s, front
+     * 28 s). Sekundärsekvensen ska ta slut senast med primären, så
+     * fronten klipps till bakens längd via
+     * MediaItem.ClippingConfiguration. Okänd längd ger null
+     * (ingen klippning hellre än en gissad).
+     */
+    fun frontClipEndMs(backDurationMs: Long, frontDurationMs: Long): Long? {
+        if (backDurationMs <= 0L || frontDurationMs <= 0L) return null
+        return min(backDurationMs, frontDurationMs)
     }
 
     /**

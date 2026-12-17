@@ -61,6 +61,8 @@ class StabilizedVideoExporter(private val context: Context) {
                            var backInfo: PipLogic.InputInfo? = null,
                            var frontInfo: PipLogic.InputInfo? = null,
                            var compositorSizes: String? = null,
+                           /** Cache-kopior av PiP-inmatningarna (v10.48). */
+                           var inputCopies: List<File> = emptyList(),
                            val result: (Uri?, String, Boolean, PipLogic.ExportStatus?) -> Unit)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -121,9 +123,34 @@ class StabilizedVideoExporter(private val context: Context) {
                 // TWO_PASS först i andrapasset, annars på själva filmen.
                 val hudOnItem = job.phase == 1 || !plan.usePip
                 if (hudOnItem) hudEffect?.let(videoEffects::add)
+                // PiP-inmatningarna kopieras till cache-filer (v10.48):
+                // kompositionen läser då vanliga fil-URI:er i stället
+                // för MediaStore content-URI:er. Enkelfilmsexporten
+                // klarar content-URI, men kompositionens två
+                // samtidiga AssetLoaders föll med kod 1001
+                // (FAILED_RUNTIME_CHECK, "Asset loader error") på
+                // Olegs S23+ i alla strategier. Kopiorna raderas
+                // när jobbet avslutas (finish/handleFailure).
+                var backInputUri = job.uri
+                var frontInputUri = job.pipUri
+                if (plan.usePip && job.phase == 0 && job.pipUri != null &&
+                    job.pipUri != job.uri) {
+                    val backCopy = copyToCache(job.uri, "back")
+                    val frontCopy = copyToCache(job.pipUri, "front")
+                    if (backCopy != null && frontCopy != null) {
+                        job.inputCopies = listOf(backCopy, frontCopy)
+                        backInputUri = Uri.fromFile(backCopy)
+                        frontInputUri = Uri.fromFile(frontCopy)
+                        Log.i("SpeedCamPip", "PiP-inmatningar kopierade till cache: " +
+                            "bak ${backCopy.length()} B, front ${frontCopy.length()} B")
+                    } else {
+                        backCopy?.delete(); frontCopy?.delete()
+                        Log.w("SpeedCamPip", "Cache-kopia misslyckades, använder original-URI:er")
+                    }
+                }
                 main.post {
                     try {
-                        val edited = EditedMediaItem.Builder(MediaItem.fromUri(job.uri))
+                        val edited = EditedMediaItem.Builder(MediaItem.fromUri(backInputUri))
                             .setEffects(Effects(emptyList(), videoEffects)).build()
                         // Bild-i-bild: bakfilmen sekvens 0 (primär, ljud+
                         // video, styr utdatastorlek/längd), fronten
@@ -135,8 +162,22 @@ class StabilizedVideoExporter(private val context: Context) {
                         // kompositören får visningsmått – geometrin i
                         // PipLogic räknar därför på roterade mått.
                         val composition = if (plan.usePip && job.phase == 0) {
-                            job.pipUri?.takeIf { it != job.uri }?.let { pip ->
-                                val frontItem = EditedMediaItem.Builder(MediaItem.fromUri(pip))
+                            frontInputUri?.takeIf { job.pipUri != job.uri }?.let { pip ->
+                                // Fronten klipps till bakens längd
+                                // (v10.48): sekundärsekvensen får aldrig
+                                // vara längre än primären (Olegs test:
+                                // bak 27 s, front 28 s).
+                                val clipEndMs = PipLogic.frontClipEndMs(
+                                    job.backInfo?.durationMs ?: 0L,
+                                    job.frontInfo?.durationMs ?: 0L)
+                                val frontMedia = if (clipEndMs != null) {
+                                    MediaItem.Builder().setUri(pip)
+                                        .setClippingConfiguration(
+                                            MediaItem.ClippingConfiguration.Builder()
+                                                .setEndPositionMs(clipEndMs).build())
+                                        .build()
+                                } else MediaItem.fromUri(pip)
+                                val frontItem = EditedMediaItem.Builder(frontMedia)
                                     .setRemoveAudio(true).build()
                                 Composition.Builder(
                                     EditedMediaItemSequence.Builder(listOf(edited)).build(),
@@ -145,10 +186,17 @@ class StabilizedVideoExporter(private val context: Context) {
                                     .setEffects(Effects(emptyList(),
                                         if (plan.hudInComposition) listOfNotNull(hudEffect)
                                         else emptyList()))
-                                    // Utan tvingat ljudspår avbryter Media3
-                                    // kompositionsexporten om ljudet inte
-                                    // börjar exakt vid timestamp 0.
-                                    .experimentalSetForceAudioTrack(true)
+                                    // INTE experimentalSetForceAudioTrack
+                                    // (v10.48): i Media3 1.6.1 appliceras
+                                    // den per sekvens (SequenceAssetLoader)
+                                    // – frontsekvensen har 1 spår (video,
+                                    // ljud borttaget) och får då ett
+                                    // påtvingat tyst ljudspår, alltså ett
+                                    // andra ljudspår i kompositionen trots
+                                    // att baken redan har ljud. Det är en
+                                    // misstänkt källa till kod 1001
+                                    // (FAILED_RUNTIME_CHECK) i alla
+                                    // strategier på Olegs telefon.
                                     .apply {
                                         // SIMPLE/TWO_PASS: HDR tonmappas till
                                         // SDR via OpenGL (1.6.1-API, verifierat
@@ -213,10 +261,19 @@ class StabilizedVideoExporter(private val context: Context) {
                                 }
                             }
                             override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                                // Hela orsakskedjan (v10.48): Media3:s
+                                // meddelande är ofta bara "Asset loader
+                                // error", den verkliga orsaken ligger
+                                // i cause (och dess cause).
+                                val causeChain = generateSequence(exportException.cause) { it.cause }
+                                    .take(3).toList()
                                 val reason = PipLogic.failureReason(
                                     exportException.errorCode,
                                     exportException.message,
-                                    exportException.cause?.javaClass?.name,
+                                    causeChain.firstOrNull()?.javaClass?.name,
+                                    causeChain.joinToString(" <- ") {
+                                        it.message ?: it.javaClass.simpleName
+                                    }.takeIf { it.isNotBlank() },
                                 )
                                 Log.e("SpeedCamPip", "Export ${job.strategy} fas ${job.phase} " +
                                     "misslyckades: $reason", exportException)
@@ -225,7 +282,7 @@ class StabilizedVideoExporter(private val context: Context) {
                         }).build()
                         if (composition != null) transformer!!.start(composition, temp.absolutePath) else transformer!!.start(edited, temp.absolutePath)
                     } catch (e: Exception) {
-                        val reason = PipLogic.failureReason(null, e.message, e.javaClass.name)
+                        val reason = PipLogic.failureReason(null, e.message, e.cause?.javaClass?.name ?: e.javaClass.name, e.cause?.message)
                         Log.e("SpeedCamPip", "Export ${job.strategy} kunde inte starta: $reason", e)
                         handleFailure(job, temp, reason, null)
                     }
@@ -233,7 +290,7 @@ class StabilizedVideoExporter(private val context: Context) {
             } catch (e: Exception) {
                 // Analys/probe-fel: gå vidare i strategikedjan (SIMPLE
                 // kör utan stabiliseringsanalys) i stället för att ge upp.
-                val reason = PipLogic.failureReason(null, e.message, e.javaClass.name)
+                val reason = PipLogic.failureReason(null, e.message, e.cause?.javaClass?.name ?: e.javaClass.name, e.cause?.message)
                 Log.e("SpeedCamPip", "Exportförberedelse ${job.strategy} misslyckades: $reason", e)
                 main.post { handleFailure(job, temp, reason, null) }
             }
@@ -275,6 +332,7 @@ class StabilizedVideoExporter(private val context: Context) {
             else job.lastPipStrategy
         val next = PipLogic.nextStrategy(job.strategy, job.pipUri != null, job.includeHud)
         if (next != null) {
+            deleteInputCopies(job)
             queue.addFirst(job.copy(
                 strategy = next, firstReason = firstReason,
                 firstErrorCode = firstCode, lastPipStrategy = lastPip))
@@ -404,10 +462,25 @@ class StabilizedVideoExporter(private val context: Context) {
                 }
         }
 
+    /** Kopierar en inmatningsfilm till cache (arbetstråd). */
+    private fun copyToCache(uri: Uri, tag: String): File? = runCatching {
+        val copy = File.createTempFile("speedcam_pip_${tag}_", ".mp4", context.cacheDir)
+        val input = checkNotNull(context.contentResolver.openInputStream(uri))
+        input.use { stream -> copy.outputStream().use { stream.copyTo(it) } }
+        check(copy.length() > 0)
+        copy
+    }.getOrNull()
+
+    private fun deleteInputCopies(job: Job) {
+        job.inputCopies.forEach { runCatching { it.delete() } }
+        job.inputCopies = emptyList()
+    }
+
     private fun finish(
         job: Job, uri: Uri?, message: String, pipIncluded: Boolean,
         status: PipLogic.ExportStatus?,
     ) {
+        deleteInputCopies(job)
         transformer = null; running = false
         try { job.result(uri, message, pipIncluded, status) } finally { next() }
     }

@@ -383,6 +383,32 @@ class PipLogicTest {
         assertTrue(PipLogic.failureReason(1, "x".repeat(500), null).length <= 170)
     }
 
+    @Test
+    fun `felorsak bar underliggande orsakskedja`() {
+        // Olegs v10.47-popup: "kod 1001: Asset loader error" sa
+        // ingenting. Cause-kedjan ska synas i orsaken.
+        val reason = PipLogic.failureReason(
+            1001, "Asset loader error",
+            "java.lang.IllegalStateException",
+            "The asset loader has no audio or video track to output.")
+        assertEquals(
+            "kod 1001: Asset loader error: orsak: IllegalStateException: " +
+                "The asset loader has no audio or video track to output.",
+            reason)
+        // Utan cause-meddelande: som förut.
+        assertEquals("kod 1001: Asset loader error",
+            PipLogic.failureReason(1001, "Asset loader error", null, null))
+    }
+
+    @Test
+    fun `fronten klipps till bakens langd`() {
+        // Olegs test: bak 27 s, front 28 s.
+        assertEquals(27_000L, PipLogic.frontClipEndMs(27_000L, 28_000L))
+        assertEquals(20_000L, PipLogic.frontClipEndMs(27_000L, 20_000L))
+        assertEquals(null, PipLogic.frontClipEndMs(0L, 28_000L))
+        assertEquals(null, PipLogic.frontClipEndMs(27_000L, 0L))
+    }
+
     // ---------- v10.47: status, märkning, strategier, popup ----------
 
     @Test
