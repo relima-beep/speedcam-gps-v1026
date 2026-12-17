@@ -48,6 +48,11 @@ object LanguageStore {
     fun tr(context: Context, source: String): String =
         L10n.translate(effective(context), source)
 
+    /** Översätter och formaterar med argument (v10.45, PiP-felorsak). */
+    fun trf(context: Context, template: String, vararg args: Any?): String =
+        runCatching { String.format(tr(context, template), *args) }
+            .getOrDefault(tr(context, template))
+
     fun onboardingDone(context: Context): Boolean =
         prefs(context).getBoolean(KEY_ONBOARDING_DONE, false)
 

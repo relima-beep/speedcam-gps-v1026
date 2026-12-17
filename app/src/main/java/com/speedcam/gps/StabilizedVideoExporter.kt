@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
@@ -37,7 +38,9 @@ class StabilizedVideoExporter(private val context: Context) {
                            val outputTag: String,
                            val pipUri: Uri?,
                            val pipRetried: Boolean = false,
-                           val result: (Uri?, String) -> Unit)
+                           /** Orsak till PiP-fallback, visas för användaren (v10.45). */
+                           val pipFailureReason: String? = null,
+                           val result: (Uri?, String, Boolean) -> Unit)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val queue = ArrayDeque<Job>()
@@ -55,11 +58,11 @@ class StabilizedVideoExporter(private val context: Context) {
         startedWallMs: Long = 0L,
         outputTag: String = RecordingTrigger.MANUAL.fileTag,
         pipUri: Uri? = null,
-        result: (Uri?, String) -> Unit,
+        result: (Uri?, String, Boolean) -> Unit,
     ) {
         if ((strength == RecordingStabilizer.Strength.OFF && !includeHud) || uri == Uri.EMPTY) {
             // Säg alltid ifrån så anroparen kan räkna ned pågående exporter.
-            main.post { result(null, "Ingen omkodning behövs") }
+            main.post { result(null, "Ingen omkodning behövs", false) }
             return
         }
         main.post {
@@ -79,7 +82,13 @@ class StabilizedVideoExporter(private val context: Context) {
                 val stabilizationApplied = effect != null
                 val videoEffects = mutableListOf<androidx.media3.common.Effect>()
                 effect?.let(videoEffects::add)
-                if (job.includeHud) videoEffects.add(OverlayEffect(listOf(RecordedHudOverlay(job.samples, job.roadMap, job.triggerLabel, job.startedWallMs, LanguageStore.effective(context)))))
+                val hudEffect = if (job.includeHud) OverlayEffect(listOf(RecordedHudOverlay(job.samples, job.roadMap, job.triggerLabel, job.startedWallMs, LanguageStore.effective(context)))) else null
+                // Utan PiP ligger HUD på själva filmen som förut. Med
+                // PiP flyttas HUD till kompositionsnivå (v10.45): den
+                // bränns då in EFTER kompositionen, ovanpå både bak
+                // och front-ruta, i stället för som effekt på
+                // primärsekvensen i en fler-sekvenskomposition.
+                if (job.pipUri == null) hudEffect?.let(videoEffects::add)
                 val temp = File.createTempFile("speedcam_stab_", ".mp4", context.cacheDir)
                 temp.delete()
                 main.post {
@@ -108,7 +117,15 @@ class StabilizedVideoExporter(private val context: Context) {
                                 Composition.Builder(
                                     EditedMediaItemSequence.Builder(listOf(edited)).build(),
                                     EditedMediaItemSequence.Builder(listOf(frontItem)).build(),
-                                ).setVideoCompositorSettings(pipCompositorSettings()).build()
+                                ).setVideoCompositorSettings(pipCompositorSettings())
+                                    .setEffects(Effects(emptyList(), listOfNotNull(hudEffect)))
+                                    // Utan tvingat ljudspår avbryter Media3
+                                    // kompositionsexporten om ljudet inte
+                                    // börjar exakt vid timestamp 0
+                                    // (Composition.Builder-dokumentationen
+                                    // i 1.6.1) – korta klipp träffas lätt.
+                                    .experimentalSetForceAudioTrack(true)
+                                    .build()
                             }
                         val bitrate = if (job.useHevc) 3_500_000 else 5_500_000
                         val encoder = DefaultEncoderFactory.Builder(context)
@@ -132,7 +149,15 @@ class StabilizedVideoExporter(private val context: Context) {
                                         stabilizationApplied -> LanguageStore.tr(context, "Stabiliserad video sparad")
                                         else -> LanguageStore.tr(context, "Video exporterad; stabilisering kunde inte appliceras")
                                     }
-                                    main.post { finish(job, saved, doneMessage) }
+                                    val pipNote = when {
+                                        saved == null -> ""
+                                        job.pipFailureReason != null ->
+                                            " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", job.pipFailureReason)
+                                        job.pipUri != null ->
+                                            " · " + LanguageStore.tr(context, "Bild-i-bild ingår")
+                                        else -> ""
+                                    }
+                                    main.post { finish(job, saved, doneMessage + pipNote) }
                                 }
                             }
                             override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
@@ -140,16 +165,28 @@ class StabilizedVideoExporter(private val context: Context) {
                                 // PiP-fel får aldrig ge en film med bara
                                 // fronten eller ingen HUD-kopia: kör om
                                 // samma jobb en gång utan PiP (v10.44).
-                                if (!retryWithoutPip(job)) {
-                                    finish(job, null, LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar"))
+                                val reason = PipLogic.failureReason(
+                                    exportException.errorCode,
+                                    exportException.message,
+                                    exportException.cause?.javaClass?.name,
+                                )
+                                Log.e("SpeedCamPip", "PiP-export misslyckades: $reason", exportException)
+                                if (!retryWithoutPip(job, reason)) {
+                                    val base = LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar")
+                                    val note = if (job.pipFailureReason != null) " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", job.pipFailureReason) else ""
+                                    finish(job, null, base + note)
                                 }
                             }
                         }).build()
                         if (composition != null) transformer!!.start(composition, temp.absolutePath) else transformer!!.start(edited, temp.absolutePath)
                     } catch (e: Exception) {
                         temp.delete()
-                        if (!retryWithoutPip(job)) {
-                            finish(job, null, LanguageStore.tr(context, "Export kunde inte starta; originalet finns kvar"))
+                        val reason = PipLogic.failureReason(null, e.message, e.javaClass.name)
+                        Log.e("SpeedCamPip", "PiP-export kunde inte starta: $reason", e)
+                        if (!retryWithoutPip(job, reason)) {
+                            val base = LanguageStore.tr(context, "Export kunde inte starta; originalet finns kvar")
+                            val note = if (job.pipFailureReason != null) " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", job.pipFailureReason) else ""
+                            finish(job, null, base + note)
                         }
                     }
                 }
@@ -164,9 +201,9 @@ class StabilizedVideoExporter(private val context: Context) {
      * om – då rapporteras felet som förut. Resultatscallbacken
      * anropas först när omförsöket är klart.
      */
-    private fun retryWithoutPip(job: Job): Boolean {
+    private fun retryWithoutPip(job: Job, reason: String): Boolean {
         if (job.pipUri == null || job.pipRetried) return false
-        queue.addFirst(job.copy(pipUri = null, pipRetried = true))
+        queue.addFirst(job.copy(pipUri = null, pipRetried = true, pipFailureReason = reason))
         transformer = null
         running = false
         next()
@@ -230,7 +267,10 @@ class StabilizedVideoExporter(private val context: Context) {
 
     private fun finish(job: Job, uri: Uri?, message: String) {
         transformer = null; running = false
-        try { job.result(uri, message) } finally { next() }
+        // pipIncluded sant bara när kompositionen verkligen kördes
+        // klart med fronten – aldrig vid fallback utan PiP.
+        val pipIncluded = uri != null && job.pipUri != null && !job.pipRetried
+        try { job.result(uri, message, pipIncluded) } finally { next() }
     }
     private fun publish(file: File, outputTag: String): Uri {
         check(file.length() > 0)

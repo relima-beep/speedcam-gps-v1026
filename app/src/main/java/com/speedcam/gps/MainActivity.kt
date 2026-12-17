@@ -259,6 +259,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         /** PiP-parning (v10.43): bak-/frontfil för samma segment. */
         var mainUri: android.net.Uri? = null
         var frontUri: android.net.Uri? = null
+        /** Segmentet startades med dubbel kamera (v10.45): PiP-väntan
+         *  ska bygga på detta, inte på aktuell kamerabindning vid
+         *  avslut – bindningen kan ha ändrats/nollställts då. */
+        var dualExpected: Boolean = false
         /** Bakexport som väntar på frontfilen för PiP-komposition. */
         var pendingMainExport: (() -> Unit)? = null
     }
@@ -279,6 +283,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val segmentCreatedAtMs: Long,
         /** Frontfilm för PiP i exporten (v10.43), null = ingen. */
         val pipUri: android.net.Uri? = null,
+        /** Bakfilmens post (v10.45): PiP-väntan vid buffertstopp. */
+        val isMain: Boolean = false,
     ) {
         val pending get() = BufferLogic.PendingBufferSegment(
             sourceUri.toString(), segmentCreatedAtMs, state.bufferWindowMs)
@@ -867,7 +873,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 if (dualEnabled) tr("DUBBEL PÅ") else tr("DUBBEL AV")) { showCameraSettings() }
             addRow("🔭", tr("Välj kamera och lins"), lensButton.text.toString()) { showCameraLensPicker() }
             addRow("🧭", tr("Originalvideo och HUD-export"),
-                if (videoPrefs().getBoolean("pip_enabled", true))
+                if (videoPrefs().getBoolean("pip_enabled", PipLogic.DEFAULT_ENABLED))
                     tr("Bild-i-bild i exporten på") else tr("Bild-i-bild i exporten av")) { showExportSettings() }
             addRow("🎬", tr("Externa kameror"),
                 if (goProBle?.isConnected == true) tr("GoPro ansluten ✓")
@@ -1647,7 +1653,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
         val pipCheck = android.widget.CheckBox(this).apply {
             text = tr("Bild-i-bild: frontkamera i exporten")
-            isChecked = prefs.getBoolean("pip_enabled", true)
+            isChecked = prefs.getBoolean("pip_enabled", PipLogic.DEFAULT_ENABLED)
             textSize = 16f
         }
         val note = TextView(this).apply {
@@ -2915,6 +2921,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val state = SegmentState(sessionTrigger, System.currentTimeMillis(),
             bufferOwned = sessionBuffer, sessionId = currentSessionId,
             bufferWindowMs = sessionBufferMs)
+        state.dualExpected = frontCapture != null
         currentSegmentState = state
         hudSamples = state.hudSamples
         locationSamples = state.locationSamples
@@ -3029,11 +3036,30 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         } else {
                             val frontUri = frontEvent.outputResults.outputUri
                             state.frontUri = frontUri
-                            // Frontvideon får samma inbrända HUD som bakvideon,
-                            // med segmentets egna sampel och startorsak – och
-                            // samma uppskjutna export i buffertläge (v10.32).
-                            handleFinalizedSegment(
-                                frontUri, stabilization, burnHud, keepOriginal, state, state.locked)
+                            // En film-designen (v10.45): med PiP på
+                            // exporteras fronten inte separat – den
+                            // ingår i bakfilmens kombinerade film och
+                            // originalet raderas efter verifierad
+                            // PiP-export. Utan PiP (eller om baken
+                            // inte exporteras) får fronten sin egen
+                            // HUD-kopia som förut.
+                            val mainWillExport = ExportLogic.shouldExport(
+                                burnHud,
+                                stabilization == RecordingStabilizer.Strength.OFF,
+                                state.trigger,
+                            )
+                            if (PipLogic.shouldSuppressFrontExport(
+                                    pipEnabled(), state.dualExpected, mainWillExport)) {
+                                segmentStore.register(
+                                    frontUri, locked = state.locked,
+                                    bufferOwned = state.bufferOwned,
+                                    createdAtMs = System.currentTimeMillis(),
+                                    bufferWindowMs = state.bufferWindowMs,
+                                )
+                            } else {
+                                handleFinalizedSegment(
+                                    frontUri, stabilization, burnHud, keepOriginal, state, state.locked)
+                            }
                             // Bakexporten väntade på frontfilen för PiP.
                             state.pendingMainExport?.let { pending ->
                                 state.pendingMainExport = null
@@ -3191,6 +3217,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 sourceUri, stabilization, burnHud, keepOriginal, state,
                 outputTagOverride, segmentCreatedAtMs,
                 pipUri = if (isMain) pipUriFor(state) else null,
+                isMain = isMain,
             )
             cleanupExpiredBuffer()
             return true
@@ -3198,8 +3225,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // PiP (v10.43): bakfilmens export väntar kort på frontfilen
         // så den kan läggas in som bild-i-bild. Frontfilen får ändå
         // sin egen HUD-kopia och originalen behålls separat. Kommer
-        // ingen frontfilm inom 3 s exporteras bakfilmen som förut.
-        if (isMain && pipEnabled() && frontCapture != null && state.frontUri == null) {
+        // ingen frontfilm inom FRONT_WAIT_MS exporteras bakfilmen
+        // som förut – men statusraden har sagt att den väntade.
+        if (PipLogic.shouldWaitForFront(isMain, pipEnabled(), state.dualExpected, state.frontUri != null)) {
+            statusText.text = tr("Väntar på frontfil för bild-i-bild…")
             state.pendingMainExport = {
                 enqueueExport(
                     sourceUri, stabilization, burnHud, keepOriginal, state, lockedNow,
@@ -3214,7 +3243,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     state.pendingMainExport = null
                     pending()
                 }
-            }, 3_000L)
+            }, PipLogic.FRONT_WAIT_MS)
             cleanupExpiredBuffer()
             return true
         }
@@ -3230,11 +3259,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun pipEnabled(): Boolean =
-        videoPrefs().getBoolean("pip_enabled", true)
+        videoPrefs().getBoolean("pip_enabled", PipLogic.DEFAULT_ENABLED)
 
     /** Frontfilm för PiP om inställningen är på och filen finns. */
     private fun pipUriFor(state: SegmentState): android.net.Uri? =
-        if (pipEnabled()) state.frontUri else null
+        PipLogic.pipUriOrNull(pipEnabled(), state.frontUri?.toString())
+            ?.let { android.net.Uri.parse(it) }
 
     /**
      * Raderar utgångna olåsta buffertsegment och kastar deras väntande
@@ -3267,7 +3297,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     /** Släpper väntande buffertsegment som nu är låsta till HUD-export. */
-    private fun releaseDeferredLockedExports() {
+    private fun releaseDeferredLockedExports(force: Boolean = false) {
         val lockedUris = segmentStore.records().filter { it.locked }.map { it.uri }.toSet()
         // Låst telemetri utan exportpost sparas nu (v10.36).
         val lockedTelemetry = pendingTelemetry.filter {
@@ -3280,7 +3310,26 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             deferredBufferExports.map { it.pending }, lockedUris,
         ).map { it.uri }.toSet()
         if (released.isEmpty()) return
-        val toExport = deferredBufferExports.filter { it.sourceUri.toString() in released }
+        // PiP (v10.45): låst baksegment vars frontfilm ännu inte
+        // avslutats väntar kvar i kön tills fronten kommer (eller
+        // timeout), annars exporteras det utan PiP trots dubbel.
+        val waiting = if (force || !pipEnabled()) emptyList() else
+            deferredBufferExports.filter {
+                it.sourceUri.toString() in released && it.isMain &&
+                    it.state.dualExpected && it.state.frontUri == null
+            }
+        waiting.forEach { deferred ->
+            deferred.state.pendingMainExport = { releaseDeferredLockedExports(force = true) }
+            segmentHandler.postDelayed({
+                deferred.state.pendingMainExport?.let { pending ->
+                    deferred.state.pendingMainExport = null
+                    pending()
+                }
+            }, PipLogic.FRONT_WAIT_MS)
+        }
+        val toExport = deferredBufferExports.filter {
+            it.sourceUri.toString() in released && it !in waiting
+        }
         deferredBufferExports.removeAll(toExport)
         toExport.forEach { deferred ->
             saveTelemetryOnce(deferred.state, deferred.segmentCreatedAtMs)
@@ -3303,9 +3352,26 @@ class MainActivity : ComponentActivity(), SensorEventListener {
      * och raderas av buffertregeln när de passerar fönstret. Utgångna
      * segment kastas oomkodade.
      */
-    private fun onBufferSessionEnded(state: SegmentState) {
+    private fun onBufferSessionEnded(state: SegmentState, force: Boolean = false) {
         if (!state.bufferOwned && deferredBufferExports.isEmpty() &&
             pendingTelemetry.isEmpty()) return
+        // PiP (v10.45): buffertstopp exporterade bakfilmen direkt vid
+        // bakens Finalize – innan frontfilen avslutats – så pipUri
+        // blev null trots dubbel kamera. Vänta på fronten (eller
+        // timeout) innan de väntande segmenten släpps.
+        if (!force && pipEnabled() && deferredBufferExports.any {
+                it.isMain && it.state.dualExpected && it.state.frontUri == null
+            }) {
+            statusText.text = tr("Väntar på frontfil för bild-i-bild…")
+            state.pendingMainExport = { onBufferSessionEnded(state, force = true) }
+            segmentHandler.postDelayed({
+                state.pendingMainExport?.let { pending ->
+                    state.pendingMainExport = null
+                    pending()
+                }
+            }, PipLogic.FRONT_WAIT_MS)
+            return
+        }
         // Sessionens eget fönster, även om Pro hunnit ändras (v10.36).
         val windowMs = if (sessionBufferMs > 0L) sessionBufferMs else bufferMs()
         val keep = BufferLogic.pendingToKeepOnSessionStop(
@@ -3384,7 +3450,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             outputTag = HudExportLogic.outputTag(
                 outputTagOverride ?: state.trigger.fileTag, burnHud),
             pipUri = pipUri,
-        ) { uri, message ->
+        ) { uri, message, pipIncluded ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
             exportingSourceUris -= sourceUri.toString()
             if (uri != null && isReadableNonEmpty(uri)) {
@@ -3409,7 +3475,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     bufferWindowMs = copyRecord.bufferWindowMs,
                 )
                 if (lastVideoUri == sourceUri) lastVideoUri = uri
-                if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
+                // En film (v10.45): verifierad PiP-export raderar
+                // BÅDA originalen – kvar i filmlistan finns bara den
+                // kombinerade filmen (låst/registrerad ovan, så
+                // låsning och bevisklipp fungerar på den). Vid
+                // misslyckad PiP rörs originalen aldrig.
+                if (PipLogic.shouldDeleteOriginalsAfterPip(pipIncluded, true)) {
+                    runCatching { contentResolver.delete(sourceUri, null, null) }
+                    segmentStore.remove(sourceUri)
+                    pipUri?.let { front ->
+                        runCatching { contentResolver.delete(front, null, null) }
+                        segmentStore.remove(front)
+                    }
+                    lastVideoUri = uri
+                } else if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
                     runCatching { contentResolver.delete(sourceUri, null, null) }
                     segmentStore.remove(sourceUri)
                 }
@@ -3431,6 +3510,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         bufferOwned = bufferOwned,
                         segmentCreatedAtMs = segmentCreatedAtMs,
                         attempt = attempt + 1,
+                        pipUri = pipUri,
                     )
                 } else if (burnHud) {
                     markHudExportFailed(sourceUri, failed = true)
@@ -4161,7 +4241,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             triggerLabel = RecordingTrigger.MANUAL.label,
             startedWallMs = currentSegmentState?.startedWallMs ?: 0L,
             outputTag = "GOPRO_HUD",
-        ) { exported, _ ->
+        ) { exported, _, _ ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
             if (!isDestroyed) {
                 Toast.makeText(

@@ -202,7 +202,10 @@ object PipLogic {
      * utdatastorleken är alltid bakfilmens, fronten skalas till
      * [rect] (~30 % bredd, aspekt bevarad) uppe till höger.
      * [frontScaleX]/[frontScaleY] är rutans storlek som andel av
-     * utdata­ramen (StaticOverlaySettings.setScale) och
+     * FRONTfilmens mått (StaticOverlaySettings.setScale – Media3
+     * multiplicerar dessutom med front/bak-aspektkvoten i
+     * OverlayMatrixProvider, så skalan måste räknas mot fronten,
+     * inte mot utdata­ramen) och
      * [frontAnchorX]/[frontAnchorY] rutans mitt i NDC (-1..1, y uppåt)
      * för setBackgroundFrameAnchor med overlayFrameAnchor (0, 0).
      */
@@ -239,12 +242,16 @@ object PipLogic {
             frontAspectRatio = frontAspect,
             widthFraction = EXPORT_WIDTH_FRACTION,
         ) ?: return null
+        // Okända frontmått: layout antog 16:9, så använd en
+        // antagen frontstorlek med samma aspekt som rutan.
+        val effectiveFrontWidth = if (frontWidth > 0) frontWidth else rect.width * 10 / 3
+        val effectiveFrontHeight = if (frontHeight > 0) frontHeight else rect.height * 10 / 3
         return CompositorGeometry(
             outputWidth = backWidth,
             outputHeight = backHeight,
             rect = rect,
-            frontScaleX = rect.width.toFloat() / backWidth,
-            frontScaleY = rect.height.toFloat() / backHeight,
+            frontScaleX = rect.width.toFloat() / effectiveFrontWidth,
+            frontScaleY = rect.height.toFloat() / effectiveFrontHeight,
             frontAnchorX = rect.centerAnchorX(backWidth),
             frontAnchorY = rect.centerAnchorY(backHeight),
         )
@@ -403,4 +410,68 @@ object PipLogic {
             visibleDurationMs = overlapMs(back, front),
         )
     }
+
+    // ---------- Exportkedja (v10.45-pipfix2) ----------
+
+    /** PiP är på som standard – nyinstallation/profil Standard. */
+    const val DEFAULT_ENABLED = true
+
+    /** Så länge bakexporten väntar på frontfilen innan den kör utan PiP. */
+    const val FRONT_WAIT_MS = 15_000L
+
+    /**
+     * Ska bakfilmens export vänta på frontfilen? Gäller alla
+     * startorsaker (manuell, buffertlås, autostart, parkering) –
+     * beslutet beror bara på att segmentet spelades in med dubbel
+     * kamera ([dualExpected] fångat vid segmentstart, inte aktuell
+     * kamerabindning vid avslut) och att frontfilen ännu saknas.
+     */
+    fun shouldWaitForFront(
+        isMain: Boolean,
+        pipEnabled: Boolean,
+        dualExpected: Boolean,
+        frontUriPresent: Boolean,
+    ): Boolean = isMain && pipEnabled && dualExpected && !frontUriPresent
+
+    /** Front-URI att skicka till exportören, eller null. */
+    fun pipUriOrNull(pipEnabled: Boolean, frontUri: String?): String? =
+        if (pipEnabled) frontUri?.takeIf { it.isNotBlank() } else null
+
+    /**
+     * Kort, rapporterbar orsak till att PiP-exporten föll tillbaka
+     * till export utan PiP. Fallbacken får aldrig vara tyst (v10.45):
+     * orsaken visas i appen så den kan rapporteras från telefonen.
+     */
+    fun failureReason(errorCode: Int?, message: String?, causeClass: String?): String {
+        val parts = mutableListOf<String>()
+        if (errorCode != null) parts += "kod $errorCode"
+        val clean = message?.replace(Regex("\\s+"), " ")?.trim()?.take(160)
+        if (!clean.isNullOrBlank()) parts += clean
+        else if (!causeClass.isNullOrBlank()) parts += causeClass.substringAfterLast('.')
+        return parts.joinToString(": ").ifBlank { "okänt fel" }
+    }
+
+    /**
+     * En film-designen (v10.45, Olegs krav): vid dubbelinspelning
+     * med PiP på ska fronten INTE exporteras som egen EDITED-film –
+     * den ingår i bakfilmens PiP-export. Gäller bara när bakfilmen
+     * faktiskt kommer att exporteras ([mainWillExport]); annars
+     * behåller fronten sin egen export som förut.
+     */
+    fun shouldSuppressFrontExport(
+        pipEnabled: Boolean,
+        dualExpected: Boolean,
+        mainWillExport: Boolean,
+    ): Boolean = pipEnabled && dualExpected && mainWillExport
+
+    /**
+     * Får originalen (bak + front) raderas så bara den kombinerade
+     * PiP-filmen finns kvar? Bara när PiP-exporten är verifierat
+     * klar och läsbar. Misslyckad PiP (fallback utan PiP eller helt
+     * fel) behåller alltid originalen.
+     */
+    fun shouldDeleteOriginalsAfterPip(
+        pipIncluded: Boolean,
+        exportReadableNonEmpty: Boolean,
+    ): Boolean = pipIncluded && exportReadableNonEmpty
 }

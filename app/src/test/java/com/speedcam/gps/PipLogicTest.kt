@@ -170,6 +170,10 @@ class PipLogicTest {
         assertEquals(324, g.rect.height)
         // Aspekten bevaras: rutans bredd/höjd = frontens 16:9.
         assertEquals(16.0 / 9.0, g.rect.width.toDouble() / g.rect.height, 0.02)
+        // Skalan räknas mot FRONTENS mått (Media3 multiplicerar
+        // med front/bak-kvoten): 576/1280, inte 576/1920.
+        assertEquals(576f / 1280f, g.frontScaleX, 0.001f)
+        assertEquals(324f / 720f, g.frontScaleY, 0.001f)
     }
 
     @Test
@@ -316,5 +320,66 @@ class PipLogicTest {
         assertEquals(0L, exact.frontGapMs)
         assertEquals(0L, exact.frontClipStartMs)
         assertEquals(60_000L, exact.visibleDurationMs)
+    }
+
+    // ---------- Exportkedja + en film (v10.45-pipfix2) ----------
+
+    @Test
+    fun `pip pa som standard - nyinstallation och profil Standard`() {
+        assertTrue(PipLogic.DEFAULT_ENABLED)
+    }
+
+    @Test
+    fun `manuell dubbel - bakexporten vantar pa frontfilen`() {
+        // Olegs fall: manuell dubbelinspelning, fronten ej avslutad.
+        assertTrue(PipLogic.shouldWaitForFront(
+            isMain = true, pipEnabled = true,
+            dualExpected = true, frontUriPresent = false))
+        // Fronten redan klar: ingen väntan, pipUri sätts direkt.
+        assertFalse(PipLogic.shouldWaitForFront(true, true, true, true))
+        // Enkelkamera / PiP av / frontfilen själv: aldrig väntan.
+        assertFalse(PipLogic.shouldWaitForFront(true, true, false, false))
+        assertFalse(PipLogic.shouldWaitForFront(true, false, true, false))
+        assertFalse(PipLogic.shouldWaitForFront(false, true, true, false))
+    }
+
+    @Test
+    fun `pipUri satt bara nar pip pa och frontfil finns`() {
+        assertEquals("content://front", PipLogic.pipUriOrNull(true, "content://front"))
+        assertNull(PipLogic.pipUriOrNull(false, "content://front"))
+        assertNull(PipLogic.pipUriOrNull(true, null))
+        assertNull(PipLogic.pipUriOrNull(true, "  "))
+    }
+
+    @Test
+    fun `en film - fronten exporteras inte separat vid pip`() {
+        assertTrue(PipLogic.shouldSuppressFrontExport(
+            pipEnabled = true, dualExpected = true, mainWillExport = true))
+        // Bakfilmen exporteras inte (HUD+stabilisering av): fronten
+        // behåller sin egen export, annars försvinner den helt.
+        assertFalse(PipLogic.shouldSuppressFrontExport(true, true, false))
+        assertFalse(PipLogic.shouldSuppressFrontExport(false, true, true))
+        assertFalse(PipLogic.shouldSuppressFrontExport(true, false, true))
+    }
+
+    @Test
+    fun `original raderas bara efter verifierad pip-export`() {
+        assertTrue(PipLogic.shouldDeleteOriginalsAfterPip(
+            pipIncluded = true, exportReadableNonEmpty = true))
+        // Fallback utan PiP eller oläsbar export: originalen kvar.
+        assertFalse(PipLogic.shouldDeleteOriginalsAfterPip(false, true))
+        assertFalse(PipLogic.shouldDeleteOriginalsAfterPip(true, false))
+        assertFalse(PipLogic.shouldDeleteOriginalsAfterPip(false, false))
+    }
+
+    @Test
+    fun `pip-fallback rapporterar orsak, aldrig tyst`() {
+        assertEquals("kod 2003: Muxer error",
+            PipLogic.failureReason(2003, "Muxer  error", "java.io.IOException"))
+        assertEquals("IllegalStateException",
+            PipLogic.failureReason(null, null, "java.lang.IllegalStateException"))
+        assertEquals("okänt fel", PipLogic.failureReason(null, " ", null))
+        // Långa meddelanden klipps så toasten förblir läsbar.
+        assertTrue(PipLogic.failureReason(1, "x".repeat(500), null).length <= 170)
     }
 }
