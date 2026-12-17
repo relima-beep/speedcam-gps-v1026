@@ -13,6 +13,7 @@ import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.StaticOverlaySettings
 import androidx.media3.common.OverlaySettings
 import androidx.media3.common.VideoCompositorSettings
+import androidx.media3.common.util.Size
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.DefaultEncoderFactory
@@ -142,7 +143,9 @@ class StabilizedVideoExporter(private val context: Context) {
      */
     private fun pipCompositorSettings(): VideoCompositorSettings =
         object : VideoCompositorSettings {
-            override fun getOutputSize(inputSizes: List<android.util.Size>): android.util.Size =
+            // Media3 1.6.1: Size är androidx.media3.common.util.Size,
+            // inte android.util.Size (Actions #166).
+            override fun getOutputSize(inputSizes: MutableList<Size>): Size =
                 inputSizes.getOrElse(1) { inputSizes.first() }
 
             override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings =
