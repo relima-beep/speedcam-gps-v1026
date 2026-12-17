@@ -63,7 +63,7 @@ class StabilizedVideoExporter(private val context: Context) {
             return
         }
         main.post {
-            queue.add(Job(uri, strength, samples, roadMap, useHevc, includeHud, triggerLabel, startedWallMs, outputTag, pipUri, result))
+            queue.add(Job(uri, strength, samples, roadMap, useHevc, includeHud, triggerLabel, startedWallMs, outputTag, pipUri, result = result))
             next()
         }
     }
@@ -90,12 +90,15 @@ class StabilizedVideoExporter(private val context: Context) {
                         // som liten overlay uppe till höger på bakfilmens
                         // HUD-export. Bakfilmen är sekvens 0 – komposi-
                         // tionens primära sekvens med ljud+video som styr
-                        // utdatastorlek/längd – och fronten sekvens 1,
-                        // enbart video utan ljud. I v10.43 låg fronten
-                        // först (ljudlöst) och baken sist, båda med de
-                        // gamla listkonstruktörerna som deklarerar
-                        // ljud+video för båda sekvenserna; på telefonen
+                        // utdatastorlek/längd – och fronten sekvens 1
+                        // med ljudet borttaget (setRemoveAudio). I v10.43
+                        // låg fronten först och baken sist; på telefonen
                         // blev EDITED-filmen då bara frontkameran.
+                        // Media3 1.6.1 (verifierat mot versionens
+                        // källkod): sekvenser byggs med
+                        // EditedMediaItemSequence.Builder(List).build();
+                        // withAudioAndVideoFrom/withVideoFrom kom först
+                        // i Media3 1.9.0 och finns inte här.
                         // Originalen behålls separat som förut.
                         val composition = job.pipUri
                             ?.takeIf { it != job.uri }
@@ -103,8 +106,8 @@ class StabilizedVideoExporter(private val context: Context) {
                                 val frontItem = EditedMediaItem.Builder(MediaItem.fromUri(pip))
                                     .setRemoveAudio(true).build()
                                 Composition.Builder(
-                                    EditedMediaItemSequence.withAudioAndVideoFrom(listOf(edited)),
-                                    EditedMediaItemSequence.withVideoFrom(listOf(frontItem)),
+                                    EditedMediaItemSequence.Builder(listOf(edited)).build(),
+                                    EditedMediaItemSequence.Builder(listOf(frontItem)).build(),
                                 ).setVideoCompositorSettings(pipCompositorSettings()).build()
                             }
                         val bitrate = if (job.useHevc) 3_500_000 else 5_500_000
