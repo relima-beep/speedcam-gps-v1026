@@ -382,4 +382,115 @@ class PipLogicTest {
         // Långa meddelanden klipps så toasten förblir läsbar.
         assertTrue(PipLogic.failureReason(1, "x".repeat(500), null).length <= 170)
     }
+
+    // ---------- v10.47: status, märkning, strategier, popup ----------
+
+    @Test
+    fun `exportstatus overlever prefs-serialisering med orsak kod och matt`() {
+        val status = PipLogic.ExportStatus(
+            outcome = PipLogic.PipOutcome.FAILED,
+            reason = "kod 7001: Video frame processing failed, encoder",
+            errorCode = 7001,
+            timeMs = 1_700_000_000_000L,
+            strategy = PipLogic.PipStrategy.TWO_PASS,
+            back = PipLogic.InputInfo(1920, 1080, 90, 22_000L, "video/hevc"),
+            front = PipLogic.InputInfo(1280, 720, 270, 22_400L, "video/avc"),
+        )
+        assertEquals(status, PipLogic.ExportStatus.decode(status.encode()))
+        assertTrue(status.isFailure)
+    }
+
+    @Test
+    fun `trasig eller tom status ger null i stallet for krasch`() {
+        assertNull(PipLogic.ExportStatus.decode(null))
+        assertNull(PipLogic.ExportStatus.decode(""))
+        assertNull(PipLogic.ExportStatus.decode("skrap"))
+        assertNull(PipLogic.ExportStatus.decode("OKAND|x||0|||"))
+    }
+
+    @Test
+    fun `inmatningsinfo beskriver matt rotation langd och mime`() {
+        assertEquals(
+            "1920×1080 rot 90° · 22 s · video/hevc",
+            PipLogic.InputInfo(1920, 1080, 90, 22_000L, "video/hevc").describe())
+        assertEquals("okänd", PipLogic.InputInfo().describe())
+    }
+
+    @Test
+    fun `strategikedjan gar full enkel tvapass utan pip`() {
+        assertEquals(PipLogic.PipStrategy.SIMPLE,
+            PipLogic.nextStrategy(PipLogic.PipStrategy.FULL, true, true))
+        assertEquals(PipLogic.PipStrategy.TWO_PASS,
+            PipLogic.nextStrategy(PipLogic.PipStrategy.SIMPLE, true, true))
+        assertEquals(PipLogic.PipStrategy.NO_PIP,
+            PipLogic.nextStrategy(PipLogic.PipStrategy.TWO_PASS, true, true))
+        assertNull(PipLogic.nextStrategy(PipLogic.PipStrategy.NO_PIP, true, true))
+        // Utan HUD är tvåpass meningslöst; utan PiP inga omförsök.
+        assertEquals(PipLogic.PipStrategy.NO_PIP,
+            PipLogic.nextStrategy(PipLogic.PipStrategy.SIMPLE, true, false))
+        assertNull(PipLogic.nextStrategy(PipLogic.PipStrategy.FULL, false, true))
+    }
+
+    @Test
+    fun `strategiplaner tvingar h264 for pip och tonmappar i enkelvagen`() {
+        val full = PipLogic.strategyPlan(PipLogic.PipStrategy.FULL, includeHud = true)
+        assertTrue(full.usePip && full.hudInComposition && full.stabilization)
+        assertTrue(full.forceH264)
+        val simple = PipLogic.strategyPlan(PipLogic.PipStrategy.SIMPLE, includeHud = true)
+        assertTrue(simple.usePip && simple.hudInComposition)
+        assertFalse(simple.stabilization)
+        assertTrue(simple.forceH264 && simple.toneMapHdrToSdr)
+        val twoPass = PipLogic.strategyPlan(PipLogic.PipStrategy.TWO_PASS, includeHud = true)
+        assertTrue(twoPass.usePip && !twoPass.hudInComposition && twoPass.hudSecondPass)
+        val noPip = PipLogic.strategyPlan(PipLogic.PipStrategy.NO_PIP, includeHud = true)
+        assertFalse(noPip.usePip)
+    }
+
+    @Test
+    fun `pip-markning ar arlig och overlever sammanslagning`() {
+        assertEquals(PipLogic.PipMark.INCLUDED, PipLogic.markFor(true, true))
+        assertEquals(PipLogic.PipMark.MISSING, PipLogic.markFor(true, false))
+        assertEquals(PipLogic.PipMark.UNKNOWN, PipLogic.markFor(false, false))
+        assertEquals(PipLogic.PipMark.INCLUDED,
+            PipLogic.mergeMark(PipLogic.PipMark.UNKNOWN, PipLogic.PipMark.INCLUDED))
+        assertEquals(PipLogic.PipMark.MISSING,
+            PipLogic.mergeMark(PipLogic.PipMark.MISSING, PipLogic.PipMark.UNKNOWN))
+        assertEquals(PipLogic.PipMark.INCLUDED,
+            PipLogic.PipMark.fromStorage("pip"))
+        assertEquals(PipLogic.PipMark.UNKNOWN, PipLogic.PipMark.fromStorage(null))
+        // Dubbla indexposter tappar aldrig märkningen.
+        val merged = DuplicateLogic.dedupeRecords(listOf(
+            SegmentRecord("uri", 10L, 100L, locked = false),
+            SegmentRecord("uri", 10L, 100L, locked = true,
+                pipMark = PipLogic.PipMark.MISSING),
+        ))
+        assertEquals(1, merged.size)
+        assertEquals(PipLogic.PipMark.MISSING, merged[0].pipMark)
+        assertTrue(merged[0].locked)
+    }
+
+    @Test
+    fun `filmlistan marker pip och utan pip`() {
+        val withPip = VideoLabelLogic.badge(
+            "SpeedCam_EDITED_MANUELL_HUD_1.mp4", locked = false,
+            pipMark = PipLogic.PipMark.INCLUDED)!!
+        assertTrue(withPip.contains("✓ PiP"))
+        val without = VideoLabelLogic.badge(
+            "SpeedCam_EDITED_MANUELL_HUD_1.mp4", locked = false,
+            pipMark = PipLogic.PipMark.MISSING)!!
+        assertTrue(without.contains("⚠ UTAN PiP"))
+        val unknown = VideoLabelLogic.badge(
+            "SpeedCam_EDITED_MANUELL_HUD_1.mp4", locked = false)!!
+        assertFalse(unknown.contains("PiP"))
+    }
+
+    @Test
+    fun `felpopup visas i forgrund och koas i bakgrund`() {
+        assertEquals(PipLogic.PopupDecision.SHOW_NOW,
+            PipLogic.popupDecision(activityResumed = true, popupAlreadyShowing = false))
+        assertEquals(PipLogic.PopupDecision.QUEUE,
+            PipLogic.popupDecision(activityResumed = false, popupAlreadyShowing = false))
+        assertEquals(PipLogic.PopupDecision.QUEUE,
+            PipLogic.popupDecision(activityResumed = true, popupAlreadyShowing = true))
+    }
 }

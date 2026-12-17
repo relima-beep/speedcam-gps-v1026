@@ -308,6 +308,7 @@ object VideoLabelLogic {
         fileName: String,
         locked: Boolean,
         hudState: HudExportLogic.HudState = HudExportLogic.HudState.NONE,
+        pipMark: PipLogic.PipMark = PipLogic.PipMark.UNKNOWN,
         translate: (String) -> String = { it },
     ): String? {
         if (fileName.isBlank()) return null
@@ -338,6 +339,13 @@ object VideoLabelLogic {
             hudState == HudExportLogic.HudState.FAILED ->
                 parts += "ORIGINAL · ⚠ HUD-EXPORT MISSLYCKADES"
             else -> parts += "ORIGINAL · UTAN HUD"
+        }
+        // PiP-märkning (v10.47): ärligt om fronten ingår eller saknas
+        // trots dubbelinspelning. Okänd (äldre fil) märks inte.
+        when (pipMark) {
+            PipLogic.PipMark.INCLUDED -> parts += "✓ PiP"
+            PipLogic.PipMark.MISSING -> parts += "⚠ UTAN PiP"
+            PipLogic.PipMark.UNKNOWN -> Unit
         }
         return parts.map(translate).joinToString(" · ")
     }

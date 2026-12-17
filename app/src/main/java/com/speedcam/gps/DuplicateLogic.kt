@@ -89,6 +89,7 @@ object DuplicateLogic {
                 locked = previous.locked || record.locked,
                 bufferOwned = previous.bufferOwned || record.bufferOwned,
                 bufferWindowMs = maxOf(previous.bufferWindowMs, record.bufferWindowMs),
+                pipMark = PipLogic.mergeMark(previous.pipMark, record.pipMark),
             )
         }
         return byUri.values.toList()

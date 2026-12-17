@@ -333,6 +333,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     /** Dubblettvakt (v10.42): bevisklipp byggs redan – dubbeltryck ger
      *  inte två paket (två filmkopior med samma namn i Videor-vyn). */
     private var evidencePackageInProgress = false
+    /** Aktiviteten i förgrunden (v10.47): felpopup visas direkt eller köas. */
+    private var activityResumed = false
+    private var errorPopupShowing = false
     private var sessionTrigger = RecordingTrigger.MANUAL
     private var currentSegmentState: SegmentState? = null
     // Pågående exporter håller foreground service vid liv i bakgrunden.
@@ -2909,6 +2912,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        // Felpopup som köades i bakgrunden/släckt skärm (v10.47)
+        // visas nu när användaren är tillbaka i appen.
+        showPendingErrorPopup()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
+    }
+
     override fun onStart() {
         super.onStart()
         // Koppla på preview-ytorna igen (v10.43) utan ombindning:
@@ -3324,6 +3340,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     bufferOwned = state.bufferOwned,
                     segmentCreatedAtMs = segmentCreatedAtMs,
                     pipUri = pipUriFor(state),
+                    pipExpected = state.dualExpected && pipEnabled(),
                 )
             }
             segmentHandler.postDelayed({
@@ -3341,6 +3358,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             bufferOwned = state.bufferOwned,
             segmentCreatedAtMs = segmentCreatedAtMs,
             pipUri = if (isMain) pipUriFor(state) else null,
+            pipExpected = isMain && state.dualExpected && pipEnabled(),
         )
         cleanupExpiredBuffer()
         return exported
@@ -3386,7 +3404,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     /** Släpper väntande buffertsegment som nu är låsta till HUD-export. */
     private fun releaseDeferredLockedExports(force: Boolean = false) {
-        val lockedUris = segmentStore.records().filter { it.locked }.map { it.uri }.toSet()
+        val records = segmentStore.records()
+        val lockedUris = records.filter { it.locked }.map { it.uri }.toSet()
         // Låst telemetri utan exportpost sparas nu (v10.36).
         val lockedTelemetry = pendingTelemetry.filter {
             it.sourceUri.toString() in lockedUris
@@ -3428,6 +3447,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 bufferOwned = true,
                 segmentCreatedAtMs = deferred.segmentCreatedAtMs,
                 pipUri = deferred.pipUri ?: pipUriFor(deferred.state),
+                pipExpected = deferred.isMain && deferred.state.dualExpected && pipEnabled(),
             )
         }
     }
@@ -3485,10 +3505,93 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 bufferOwned = true,
                 segmentCreatedAtMs = deferred.segmentCreatedAtMs,
                 pipUri = deferred.pipUri ?: pipUriFor(deferred.state),
+                pipExpected = deferred.isMain && deferred.state.dualExpected && pipEnabled(),
             )
         }
         // Sessionens eget fönster, inte aktuellt (v10.38).
         cleanupExpiredBuffer(windowMs)
+    }
+
+    // ---------- Beständig PiP-status + felpopup (v10.47) ----------
+
+    private fun pipStatusPrefs() = getSharedPreferences("pip_export", MODE_PRIVATE)
+
+    /** Senaste PiP-exportstatus ur prefs, eller null om ingen ännu. */
+    private fun lastPipStatus(): PipLogic.ExportStatus? =
+        PipLogic.ExportStatus.decode(pipStatusPrefs().getString("last_status", null))
+
+    /**
+     * Sparar statusen beständigt (filmlistans översta rad) och vid
+     * fel köar/visar popupen. Lyckad PiP ger ingen popup.
+     */
+    private fun recordPipStatus(status: PipLogic.ExportStatus) {
+        pipStatusPrefs().edit().putString("last_status", status.encode()).apply()
+        if (status.isFailure) queueErrorPopup(status.encode())
+    }
+
+    /**
+     * Felpopup (Olegs önskemål v10.47): tydlig titel, exakt orsak
+     * med felkod, OK-knapp, försvinner inte av sig själv. I
+     * bakgrunden/släckt skärm köas den i prefs och visas i onResume.
+     * [encoded] är ExportStatus.encode() eller "EXPORT|<meddelande>"
+     * för annan export (t.ex. GoPro/HUD) utan PiP-status.
+     */
+    private fun queueErrorPopup(encoded: String) {
+        pipStatusPrefs().edit().putString("pending_popup", encoded).apply()
+        if (PipLogic.popupDecision(activityResumed, errorPopupShowing) ==
+            PipLogic.PopupDecision.SHOW_NOW && !isDestroyed) {
+            showPendingErrorPopup()
+        }
+    }
+
+    private fun showPendingErrorPopup() {
+        if (errorPopupShowing || isDestroyed) return
+        val encoded = pipStatusPrefs().getString("pending_popup", null) ?: return
+        val status = PipLogic.ExportStatus.decode(encoded)
+        val title: String
+        val message: String
+        if (status != null) {
+            title = tr("⚠ Bild-i-bild misslyckades")
+            message = pipStatusDetail(status) + "\n\n" +
+                tr("Originalen finns kvar – ingen film har raderats.")
+        } else {
+            title = tr("⚠ Exporten misslyckades")
+            message = encoded.removePrefix("EXPORT|") + "\n\n" +
+                tr("Originalen finns kvar – ingen film har raderats.")
+        }
+        errorPopupShowing = true
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton(tr("OK")) { _, _ ->
+                errorPopupShowing = false
+                pipStatusPrefs().edit().remove("pending_popup").apply()
+            }
+            .show()
+    }
+
+    /** Detaljrader för statusrad/popup: orsak, tid, strategi, mått. */
+    private fun pipStatusDetail(status: PipLogic.ExportStatus): String {
+        val lines = mutableListOf<String>()
+        if (status.reason.isNotBlank()) lines += trf("Orsak: %s", tr(status.reason))
+        if (status.timeMs > 0L) {
+            val time = java.text.SimpleDateFormat("d MMM, HH:mm:ss", Locale.getDefault())
+                .format(java.util.Date(status.timeMs))
+            lines += trf("Tid: %s", time)
+        }
+        status.strategy?.let { lines += trf("Strategi: %s", it.name) }
+        status.back?.let { lines += trf("Bak: %s", it.describe()) }
+        status.front?.let { lines += trf("Front: %s", it.describe()) }
+        return lines.joinToString("\n")
+    }
+
+    /** Rubrik för filmlistans statusrad, översatt. */
+    private fun pipStatusHeadline(status: PipLogic.ExportStatus): String = when (status.outcome) {
+        PipLogic.PipOutcome.SUCCESS -> tr("Senaste bild-i-bild-export: lyckades ✓")
+        PipLogic.PipOutcome.FAILED -> tr("Senaste bild-i-bild-export: misslyckades ⚠")
+        PipLogic.PipOutcome.NOT_ATTEMPTED ->
+            tr("Senaste bild-i-bild-export: genomfördes inte ⚠")
     }
 
     /** Original vars HUD-export misslyckades, beständigt märkta i filmlistan. */
@@ -3514,6 +3617,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         segmentCreatedAtMs: Long = System.currentTimeMillis(),
         attempt: Int = 0,
         pipUri: android.net.Uri? = null,
+        /** Dubbelinspelning med PiP på: fronten förväntas ingå (v10.47). */
+        pipExpected: Boolean = false,
+        recordPipSkip: Boolean = true,
     ): Boolean {
         if (!ExportLogic.shouldExport(burnHud, stabilization == RecordingStabilizer.Strength.OFF, state.trigger)) {
             return false
@@ -3523,6 +3629,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // efter ett misslyckande påverkas inte: callbacken tar bort
         // URI:n ur mängden innan den köar omförsöket.
         if (sourceUri.toString() in exportingSourceUris) return true
+        // PiP förväntades men frontfilen saknas (v10.47): beständig
+        // status + felpopup i stället för tyst export utan front.
+        if (pipExpected && pipUri == null && recordPipSkip) {
+            recordPipStatus(PipLogic.ExportStatus(
+                outcome = PipLogic.PipOutcome.NOT_ATTEMPTED,
+                reason = "Frontfilmen saknades när exporten startade",
+                timeMs = System.currentTimeMillis(),
+            ))
+        }
         // Omförsöket (attempt 1) kör enklast möjliga väg till inbränd HUD:
         // ingen digital stabiliseringsanalys, H.264 i stället för H.265.
         val useHevc = attempt == 0 &&
@@ -3538,7 +3653,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             outputTag = HudExportLogic.outputTag(
                 outputTagOverride ?: state.trigger.fileTag, burnHud),
             pipUri = pipUri,
-        ) { uri, message, pipIncluded ->
+        ) { uri, message, pipIncluded, pipStatus ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
             exportingSourceUris -= sourceUri.toString()
             if (uri != null && isReadableNonEmpty(uri)) {
@@ -3561,6 +3676,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     bufferOwned = copyRecord.bufferOwned,
                     createdAtMs = copyRecord.createdAtMs,
                     bufferWindowMs = copyRecord.bufferWindowMs,
+                    // PiP-märkning per film (v10.47): ✓ PiP / ⚠ UTAN PiP.
+                    pipMark = PipLogic.markFor(pipExpected || pipUri != null, pipIncluded),
                 )
                 if (lastVideoUri == sourceUri) lastVideoUri = uri
                 // En film (v10.45): verifierad PiP-export raderar
@@ -3585,6 +3702,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 segmentStore.enforceLoop(sessionLoopLimitBytes, protectedUris = protected)
             }
             var displayMessage = message
+            val willRetry = (uri == null || !isReadableNonEmpty(uri)) &&
+                HudExportLogic.shouldRetryExport(burnHud, attempt)
             if (uri == null || !isReadableNonEmpty(uri)) {
                 // Exporten misslyckades: en film utan HUD ska aldrig vara
                 // tyst (v10.34). Försök en gång till enklare, märk annars
@@ -3599,10 +3718,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         segmentCreatedAtMs = segmentCreatedAtMs,
                         attempt = attempt + 1,
                         pipUri = pipUri,
+                        pipExpected = pipExpected,
+                        recordPipSkip = false,
                     )
                 } else if (burnHud) {
                     markHudExportFailed(sourceUri, failed = true)
                     displayMessage = tr("⚠ HUD kunde inte brännas in – originalet finns kvar utan HUD (märkt i filmlistan)")
+                }
+            }
+            // Beständig PiP-status + felpopup (v10.47), först när
+            // utfallet är slutgiltigt (inte inför HUD-omförsöket).
+            if (!willRetry) {
+                if (pipStatus != null && (pipExpected || pipUri != null)) {
+                    recordPipStatus(pipStatus)
+                } else if ((uri == null || !isReadableNonEmpty(uri)) && !pipExpected) {
+                    // Annan export misslyckades: popup med felet.
+                    val detail = pipStatus?.reason?.takeIf { it.isNotBlank() }
+                        ?.let { "\n" + trf("Orsak: %s", it) } ?: ""
+                    queueErrorPopup("EXPORT|" + displayMessage + detail)
                 }
             }
             // En fördröjd export kan ha passerat buffertfönstret: städa
@@ -3752,8 +3885,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
 
         if (videos.isEmpty()) {
+            val status = lastPipStatus()
+            val message = tr("Inga filmer sparade ännu. Dina inspelningar visas här.") +
+                if (status != null) "\n\n" + pipStatusHeadline(status) +
+                    "\n" + pipStatusDetail(status) else ""
             AlertDialog.Builder(this).setTitle(tr("Senaste filmerna"))
-                .setMessage(tr("Inga filmer sparade ännu. Dina inspelningar visas här."))
+                .setMessage(message)
                 .setPositiveButton(tr("Stäng"), null).show()
             return
         }
@@ -3761,6 +3898,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // Miniatyrbild bredvid varje film: original, exporter, segment,
         // låsta incidentsegment, frontvideo och automatiska inspelningar.
         val lockedUris = segmentStore.records().filter { it.locked }.map { it.uri }.toSet()
+        val pipMarks = segmentStore.records().associate { it.uri to it.pipMark }
         // HUD-status per original (v10.34): pågående export, väntande
         // buffertsegment och misslyckad export märks ärligt i listan.
         val deferredUris = deferredBufferExports.map { it.sourceUri.toString() }.toSet()
@@ -3771,6 +3909,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         var dialog: AlertDialog? = null
+        // Beständig PiP-exportstatus överst (v10.47): läsbar i
+        // efterhand, markerbar text för skärmbild/kopiering.
+        lastPipStatus()?.let { status ->
+            list.addView(TextView(this).apply {
+                text = pipStatusHeadline(status) +
+                    pipStatusDetail(status).takeIf { it.isNotBlank() }
+                        ?.let { "\n" + it }.orEmpty()
+                setTextColor(when (status.outcome) {
+                    PipLogic.PipOutcome.SUCCESS -> 0xFF7BD88A.toInt()
+                    else -> 0xFFFFB74D.toInt()
+                })
+                textSize = 13f
+                setTextIsSelectable(true)
+                setPadding(dp(6), dp(6), dp(6), dp(8))
+            })
+        }
         list.addView(TextView(this).apply {
             text = tnote("film_legend")
             setTextColor(0xFFB8BDC7.toInt())
@@ -3789,7 +3943,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 else -> HudExportLogic.HudState.NONE
             }
             val badge = VideoLabelLogic.badge(
-                video.name, video.uri.toString() in lockedUris, hudState) { tr(it) }
+                video.name, video.uri.toString() in lockedUris, hudState,
+                pipMarks[video.uri.toString()] ?: PipLogic.PipMark.UNKNOWN) { tr(it) }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -4329,8 +4484,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             triggerLabel = RecordingTrigger.MANUAL.label,
             startedWallMs = currentSegmentState?.startedWallMs ?: 0L,
             outputTag = "GOPRO_HUD",
-        ) { exported, _, _ ->
+        ) { exported, _, _, exportStatus ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
+            // Annan export misslyckades: felpopup (v10.47).
+            if (exported == null) {
+                val detail = exportStatus?.reason?.takeIf { it.isNotBlank() }
+                    ?.let { "\n" + trf("Orsak: %s", it) } ?: ""
+                queueErrorPopup("EXPORT|" +
+                    tr("HUD kunde inte brännas in i GoPro-filmen – originalet finns kvar") +
+                    detail)
+            }
             if (!isDestroyed) {
                 Toast.makeText(
                     this,

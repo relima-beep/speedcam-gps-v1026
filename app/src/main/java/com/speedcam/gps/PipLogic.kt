@@ -474,4 +474,183 @@ object PipLogic {
         pipIncluded: Boolean,
         exportReadableNonEmpty: Boolean,
     ): Boolean = pipIncluded && exportReadableNonEmpty
+
+    // ---------- Beständig status, märkning, strategier (v10.47) ----------
+
+    /**
+     * PiP-märkning per film i segmentindexet. [UNKNOWN] för filmer
+     * från före v10.47 och enkelkamera; [INCLUDED] när fronten
+     * verkligen ingår i EDITED-filmen; [MISSING] när dubbelinspelning
+     * förväntades men fronten saknas i exporten – ärligt i listan,
+     * aldrig tyst (Olegs v10.46-test: EDITED utan front, SELFIE kvar,
+     * statusmeddelandet missades).
+     */
+    enum class PipMark(val storage: String) {
+        UNKNOWN(""), INCLUDED("pip"), MISSING("nopip");
+
+        companion object {
+            fun fromStorage(value: String?): PipMark =
+                entries.firstOrNull { it.storage == value } ?: UNKNOWN
+        }
+    }
+
+    /** Slår ihop märkningar vid dubbel registrering: känd vinner. */
+    fun mergeMark(a: PipMark, b: PipMark): PipMark = when {
+        a == PipMark.INCLUDED || b == PipMark.INCLUDED -> PipMark.INCLUDED
+        a == PipMark.MISSING || b == PipMark.MISSING -> PipMark.MISSING
+        else -> PipMark.UNKNOWN
+    }
+
+    /** Märkning för en exportkopia utifrån förväntan och utfall. */
+    fun markFor(pipExpected: Boolean, pipIncluded: Boolean): PipMark = when {
+        pipIncluded -> PipMark.INCLUDED
+        pipExpected -> PipMark.MISSING
+        else -> PipMark.UNKNOWN
+    }
+
+    /**
+     * Exportstrategier vid PiP, i försöksordning. Alla PiP-försök
+     * tvingar H.264 (v10.47): H.265 var standardvalet och PiP-
+     * komposition + H.265-kodare är en misstänkt felkälla på S23+.
+     * - [FULL]: PiP + HUD på kompositionsnivå + stabilisering som inställt.
+     * - [SIMPLE]: PiP + HUD, ingen stabilisering, HDR tonmappas till
+     *   SDR via OpenGL (Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+     *   i Media3 1.6.1) – tar bort stabiliserings-/HDR-variablerna.
+     * - [TWO_PASS]: först enkel PiP-komposition utan HUD-overlay,
+     *   sedan HUD i ett andra pass på den kombinerade filmen.
+     * - [NO_PIP]: sista utväg utan front (originalen behålls).
+     */
+    enum class PipStrategy { FULL, SIMPLE, TWO_PASS, NO_PIP }
+
+    /** Nästa strategi efter ett misslyckande, eller null om slut. */
+    fun nextStrategy(current: PipStrategy, pipAttempted: Boolean, includeHud: Boolean): PipStrategy? {
+        if (!pipAttempted) return null
+        return when (current) {
+            PipStrategy.FULL -> PipStrategy.SIMPLE
+            // Utan HUD är tvåpass samma sak som SIMPLE – hoppa över.
+            PipStrategy.SIMPLE -> if (includeHud) PipStrategy.TWO_PASS else PipStrategy.NO_PIP
+            PipStrategy.TWO_PASS -> PipStrategy.NO_PIP
+            PipStrategy.NO_PIP -> null
+        }
+    }
+
+    /** Vad en strategi gör, så exportören och testerna delar sanningen. */
+    data class StrategyPlan(
+        val usePip: Boolean,
+        val hudInComposition: Boolean,
+        val hudSecondPass: Boolean,
+        val stabilization: Boolean,
+        val forceH264: Boolean,
+        val toneMapHdrToSdr: Boolean,
+    )
+
+    fun strategyPlan(strategy: PipStrategy, includeHud: Boolean): StrategyPlan = when (strategy) {
+        PipStrategy.FULL -> StrategyPlan(
+            usePip = true, hudInComposition = includeHud, hudSecondPass = false,
+            stabilization = true, forceH264 = true, toneMapHdrToSdr = false)
+        PipStrategy.SIMPLE -> StrategyPlan(
+            usePip = true, hudInComposition = includeHud, hudSecondPass = false,
+            stabilization = false, forceH264 = true, toneMapHdrToSdr = true)
+        PipStrategy.TWO_PASS -> StrategyPlan(
+            usePip = true, hudInComposition = false, hudSecondPass = includeHud,
+            stabilization = false, forceH264 = true, toneMapHdrToSdr = true)
+        PipStrategy.NO_PIP -> StrategyPlan(
+            usePip = false, hudInComposition = false, hudSecondPass = false,
+            stabilization = true, forceH264 = false, toneMapHdrToSdr = false)
+    }
+
+    /** Inmatningsfilm faktiska mått/rotation, för statusraden. */
+    data class InputInfo(
+        val width: Int = 0,
+        val height: Int = 0,
+        val rotationDeg: Int = 0,
+        val durationMs: Long = 0L,
+        val mime: String = "",
+    ) {
+        /** T.ex. "1920×1080 rot 90° · 22 s · video/hevc"; "okänd" om tom. */
+        fun describe(): String {
+            if (width <= 0 || height <= 0) return "okänd"
+            val parts = mutableListOf("${width}×${height} rot ${rotationDeg}°")
+            if (durationMs > 0L) parts += "${(durationMs + 500L) / 1000L} s"
+            if (mime.isNotBlank()) parts += mime
+            return parts.joinToString(" · ")
+        }
+
+        internal fun encode(): String =
+            listOf(width, height, rotationDeg, durationMs, clean(mime).replace(',', ';')).joinToString(",")
+
+        companion object {
+            internal fun decode(raw: String): InputInfo? {
+                val p = raw.split(",")
+                if (p.size != 5) return null
+                return InputInfo(
+                    width = p[0].toIntOrNull() ?: return null,
+                    height = p[1].toIntOrNull() ?: return null,
+                    rotationDeg = p[2].toIntOrNull() ?: return null,
+                    durationMs = p[3].toLongOrNull() ?: return null,
+                    mime = p[4],
+                )
+            }
+        }
+    }
+
+    enum class PipOutcome { SUCCESS, FAILED, NOT_ATTEMPTED }
+
+    /**
+     * Senaste PiP-exportstatus, sparad beständigt i prefs och visad
+     * överst i filmlistan (v10.47) så den kan läsas i efterhand och
+     * skickas som skärmbild – en toast räcker inte.
+     */
+    data class ExportStatus(
+        val outcome: PipOutcome,
+        /** Exakt orsak inklusive felkod, t.ex. "kod 7001: …". */
+        val reason: String = "",
+        val errorCode: Int? = null,
+        val timeMs: Long = 0L,
+        val strategy: PipStrategy? = null,
+        val back: InputInfo? = null,
+        val front: InputInfo? = null,
+    ) {
+        val isFailure: Boolean get() = outcome != PipOutcome.SUCCESS
+
+        /** Serialisering för SharedPreferences (pipe-separerad, rensad). */
+        fun encode(): String = listOf(
+            outcome.name,
+            clean(reason),
+            errorCode?.toString() ?: "",
+            timeMs.toString(),
+            strategy?.name ?: "",
+            back?.encode() ?: "",
+            front?.encode() ?: "",
+        ).joinToString("|")
+
+        companion object {
+            fun decode(raw: String?): ExportStatus? {
+                if (raw.isNullOrBlank()) return null
+                val p = raw.split("|")
+                if (p.size != 7) return null
+                val outcome = PipOutcome.entries.firstOrNull { it.name == p[0] } ?: return null
+                return ExportStatus(
+                    outcome = outcome,
+                    reason = p[1],
+                    errorCode = p[2].toIntOrNull(),
+                    timeMs = p[3].toLongOrNull() ?: 0L,
+                    strategy = PipStrategy.entries.firstOrNull { it.name == p[4] },
+                    back = p[5].takeIf { it.isNotEmpty() }?.let { InputInfo.decode(it) },
+                    front = p[6].takeIf { it.isNotEmpty() }?.let { InputInfo.decode(it) },
+                )
+            }
+        }
+    }
+
+    private fun clean(value: String): String =
+        value.replace('|', '/')
+            .replace(Regex("\\s+"), " ").trim().take(300)
+
+    /** Ska felpopupen visas nu eller köas till onResume (v10.47)? */
+    enum class PopupDecision { SHOW_NOW, QUEUE }
+
+    fun popupDecision(activityResumed: Boolean, popupAlreadyShowing: Boolean): PopupDecision =
+        if (activityResumed && !popupAlreadyShowing) PopupDecision.SHOW_NOW
+        else PopupDecision.QUEUE
 }

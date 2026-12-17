@@ -19,6 +19,8 @@ data class SegmentRecord(
      * segmenten inte raderas i efterhand med 2-minutersfönster.
      */
     val bufferWindowMs: Long = 0L,
+    /** PiP-märkning för exportkopior (v10.47), se PipLogic.PipMark. */
+    val pipMark: PipLogic.PipMark = PipLogic.PipMark.UNKNOWN,
 )
 
 object LoopLogic {

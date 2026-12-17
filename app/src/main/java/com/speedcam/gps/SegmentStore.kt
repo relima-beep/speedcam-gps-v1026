@@ -35,6 +35,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                             locked = item.optBoolean("locked", false),
                             bufferOwned = item.optBoolean("buffer", false),
                             bufferWindowMs = item.optLong("window", 0L),
+                            pipMark = PipLogic.PipMark.fromStorage(item.optString("pip")),
                         )
                     )
                 }
@@ -54,6 +55,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
                     .put("locked", record.locked)
                     .put("buffer", record.bufferOwned)
                     .put("window", record.bufferWindowMs)
+                    .put("pip", record.pipMark.storage)
             )
         }
         prefs.edit().putString(KEY, array.toString()).apply()
@@ -74,6 +76,7 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
         bufferOwned: Boolean = false,
         createdAtMs: Long? = null,
         bufferWindowMs: Long = 0L,
+        pipMark: PipLogic.PipMark = PipLogic.PipMark.UNKNOWN,
     ) {
         if (uri == Uri.EMPTY) return
         val size = sizeBytes ?: querySize(uri)
@@ -89,6 +92,8 @@ class SegmentStore(context: Context, prefsName: String = "segment_index") {
             bufferOwned = bufferOwned || (previous?.bufferOwned == true),
             // Sessionens fönster (v10.38) tappas aldrig vid omregistrering.
             bufferWindowMs = maxOf(bufferWindowMs, previous?.bufferWindowMs ?: 0L),
+            // PiP-märkningen (v10.47) tappas aldrig vid omregistrering.
+            pipMark = PipLogic.mergeMark(previous?.pipMark ?: PipLogic.PipMark.UNKNOWN, pipMark),
         )
         save(updated)
     }

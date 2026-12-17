@@ -2,6 +2,7 @@ package com.speedcam.gps
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -28,7 +29,17 @@ import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 
-/** Sequential export. This class never deletes the source; the caller decides after a verified export. */
+/**
+ * Sequential export. This class never deletes the source; the caller
+ * decides after a verified export.
+ *
+ * PiP-strategier (v10.47): FULL → SIMPLE → TWO_PASS → NO_PIP, se
+ * [PipLogic.PipStrategy]. Alla PiP-försök tvingar H.264. Resultatet
+ * bär en [PipLogic.ExportStatus] (utfall, exakt orsak med felkod,
+ * strategi, inmatningarnas mått/rotation) som anroparen sparar
+ * beständigt och visar i filmlistan + popup vid fel – fallbacken
+ * utan PiP är aldrig tyst.
+ */
 @UnstableApi
 class StabilizedVideoExporter(private val context: Context) {
     private data class Job(val uri: Uri, val strength: RecordingStabilizer.Strength,
@@ -37,10 +48,20 @@ class StabilizedVideoExporter(private val context: Context) {
                            val triggerLabel: String, val startedWallMs: Long,
                            val outputTag: String,
                            val pipUri: Uri?,
-                           val pipRetried: Boolean = false,
-                           /** Orsak till PiP-fallback, visas för användaren (v10.45). */
-                           val pipFailureReason: String? = null,
-                           val result: (Uri?, String, Boolean) -> Unit)
+                           val strategy: PipLogic.PipStrategy =
+                               if (pipUri != null) PipLogic.PipStrategy.FULL
+                               else PipLogic.PipStrategy.NO_PIP,
+                           /** 1 = HUD-andrapass på kombinerad PiP-film (TWO_PASS). */
+                           val phase: Int = 0,
+                           val combinedTemp: File? = null,
+                           /** Första PiP-felet, bevaras genom strategikedjan. */
+                           val firstReason: String? = null,
+                           val firstErrorCode: Int? = null,
+                           val lastPipStrategy: PipLogic.PipStrategy? = null,
+                           var backInfo: PipLogic.InputInfo? = null,
+                           var frontInfo: PipLogic.InputInfo? = null,
+                           var compositorSizes: String? = null,
+                           val result: (Uri?, String, Boolean, PipLogic.ExportStatus?) -> Unit)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val queue = ArrayDeque<Job>()
@@ -58,11 +79,11 @@ class StabilizedVideoExporter(private val context: Context) {
         startedWallMs: Long = 0L,
         outputTag: String = RecordingTrigger.MANUAL.fileTag,
         pipUri: Uri? = null,
-        result: (Uri?, String, Boolean) -> Unit,
+        result: (Uri?, String, Boolean, PipLogic.ExportStatus?) -> Unit,
     ) {
         if ((strength == RecordingStabilizer.Strength.OFF && !includeHud) || uri == Uri.EMPTY) {
             // Säg alltid ifrån så anroparen kan räkna ned pågående exporter.
-            main.post { result(null, "Ingen omkodning behövs", false) }
+            main.post { result(null, "Ingen omkodning behövs", false, null) }
             return
         }
         main.post {
@@ -75,152 +96,266 @@ class StabilizedVideoExporter(private val context: Context) {
         if (running || queue.isEmpty()) return
         running = true
         val job = queue.removeFirst()
+        val plan = PipLogic.strategyPlan(job.strategy, job.includeHud)
         worker.execute {
+            val temp = File.createTempFile("speedcam_stab_", ".mp4", context.cacheDir)
+            temp.delete()
             try {
-                val effect = if (job.strength == RecordingStabilizer.Strength.OFF) null
+                // Inmatningarnas verkliga mått/rotation för statusen
+                // (v10.47) – hämtas en gång, följer med genom kedjan.
+                if (job.backInfo == null && job.phase == 0) {
+                    job.backInfo = probe(job.uri)
+                    job.frontInfo = job.pipUri?.let { probe(it) }
+                    Log.i("SpeedCamPip", "PiP-export ${job.strategy}: " +
+                        "bak ${job.backInfo?.describe()} front ${job.frontInfo?.describe()}")
+                }
+                val effect = if (!plan.stabilization ||
+                    job.strength == RecordingStabilizer.Strength.OFF || job.phase == 1) null
                     else RecordingStabilizer.analyze(context, job.uri, job.strength)
                 val stabilizationApplied = effect != null
                 val videoEffects = mutableListOf<androidx.media3.common.Effect>()
                 effect?.let(videoEffects::add)
                 val hudEffect = if (job.includeHud) OverlayEffect(listOf(RecordedHudOverlay(job.samples, job.roadMap, job.triggerLabel, job.startedWallMs, LanguageStore.effective(context)))) else null
-                // Utan PiP ligger HUD på själva filmen som förut. Med
-                // PiP flyttas HUD till kompositionsnivå (v10.45): den
-                // bränns då in EFTER kompositionen, ovanpå både bak
-                // och front-ruta, i stället för som effekt på
-                // primärsekvensen i en fler-sekvenskomposition.
-                if (job.pipUri == null) hudEffect?.let(videoEffects::add)
-                val temp = File.createTempFile("speedcam_stab_", ".mp4", context.cacheDir)
-                temp.delete()
+                // HUD-placering: med PiP på kompositionsnivå (bränns
+                // efter kompositionen, ovanpå bak + front-ruta), i
+                // TWO_PASS först i andrapasset, annars på själva filmen.
+                val hudOnItem = job.phase == 1 || !plan.usePip
+                if (hudOnItem) hudEffect?.let(videoEffects::add)
                 main.post {
                     try {
                         val edited = EditedMediaItem.Builder(MediaItem.fromUri(job.uri))
                             .setEffects(Effects(emptyList(), videoEffects)).build()
-                        // Bild-i-bild (v10.43, fixad v10.44): frontfilmen
-                        // som liten overlay uppe till höger på bakfilmens
-                        // HUD-export. Bakfilmen är sekvens 0 – komposi-
-                        // tionens primära sekvens med ljud+video som styr
-                        // utdatastorlek/längd – och fronten sekvens 1
-                        // med ljudet borttaget (setRemoveAudio). I v10.43
-                        // låg fronten först och baken sist; på telefonen
-                        // blev EDITED-filmen då bara frontkameran.
-                        // Media3 1.6.1 (verifierat mot versionens
-                        // källkod): sekvenser byggs med
+                        // Bild-i-bild: bakfilmen sekvens 0 (primär, ljud+
+                        // video, styr utdatastorlek/längd), fronten
+                        // sekvens 1 med ljudet borttaget. Media3 1.6.1
+                        // (verifierat mot källkoden): sekvenser byggs med
                         // EditedMediaItemSequence.Builder(List).build();
-                        // withAudioAndVideoFrom/withVideoFrom kom först
-                        // i Media3 1.9.0 och finns inte här.
-                        // Originalen behålls separat som förut.
-                        val composition = job.pipUri
-                            ?.takeIf { it != job.uri }
-                            ?.let { pip ->
+                        // dekodern roterar bildrutorna (VideoFrame-
+                        // ProcessingWrapper.applyDecoderRotation), så
+                        // kompositören får visningsmått – geometrin i
+                        // PipLogic räknar därför på roterade mått.
+                        val composition = if (plan.usePip && job.phase == 0) {
+                            job.pipUri?.takeIf { it != job.uri }?.let { pip ->
                                 val frontItem = EditedMediaItem.Builder(MediaItem.fromUri(pip))
                                     .setRemoveAudio(true).build()
                                 Composition.Builder(
                                     EditedMediaItemSequence.Builder(listOf(edited)).build(),
                                     EditedMediaItemSequence.Builder(listOf(frontItem)).build(),
-                                ).setVideoCompositorSettings(pipCompositorSettings())
-                                    .setEffects(Effects(emptyList(), listOfNotNull(hudEffect)))
+                                ).setVideoCompositorSettings(pipCompositorSettings(job))
+                                    .setEffects(Effects(emptyList(),
+                                        if (plan.hudInComposition) listOfNotNull(hudEffect)
+                                        else emptyList()))
                                     // Utan tvingat ljudspår avbryter Media3
                                     // kompositionsexporten om ljudet inte
-                                    // börjar exakt vid timestamp 0
-                                    // (Composition.Builder-dokumentationen
-                                    // i 1.6.1) – korta klipp träffas lätt.
+                                    // börjar exakt vid timestamp 0.
                                     .experimentalSetForceAudioTrack(true)
+                                    .apply {
+                                        // SIMPLE/TWO_PASS: HDR tonmappas till
+                                        // SDR via OpenGL (1.6.1-API, verifierat
+                                        // i Composition.java) i stället för
+                                        // standardvalet KEEP_HDR.
+                                        if (plan.toneMapHdrToSdr) setHdrMode(
+                                            Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                                    }
                                     .build()
                             }
-                        val bitrate = if (job.useHevc) 3_500_000 else 5_500_000
+                        } else null
+                        // PiP tvingar H.264 (v10.47): H.265 är standard-
+                        // valet i appen och komposition + H.265-kodare
+                        // är en misstänkt felkälla på S23+.
+                        val useHevc = job.useHevc && !plan.forceH264 && job.pipUri == null
+                        val bitrate = if (useHevc) 3_500_000 else 5_500_000
                         val encoder = DefaultEncoderFactory.Builder(context)
                             .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(bitrate).build())
                             .build()
                         transformer = Transformer.Builder(context)
-                            .setVideoMimeType(if (job.useHevc) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)
+                            .setVideoMimeType(if (useHevc) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)
                             .setEncoderFactory(encoder)
                             .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                if (plan.hudSecondPass && job.phase == 0 && job.includeHud) {
+                                    // TWO_PASS: kombinerad film klar, bränn
+                                    // HUD i andra passet innan publicering.
+                                    queue.addFirst(job.copy(
+                                        uri = Uri.fromFile(temp), phase = 1,
+                                        combinedTemp = temp))
+                                    transformer = null
+                                    running = false
+                                    next()
+                                    return
+                                }
                                 worker.execute {
                                     val saved = runCatching { publish(temp, job.outputTag) }.getOrNull()
                                     temp.delete()
+                                    job.combinedTemp?.delete()
                                     val doneMessage = when {
                                         saved == null -> LanguageStore.tr(context, "Exportfel; originalet finns kvar")
                                         job.includeHud && job.strength != RecordingStabilizer.Strength.OFF && stabilizationApplied ->
                                             LanguageStore.tr(context, "Video klar: HUD inbränd och stabilisering exporterad")
-                                        job.includeHud && job.strength != RecordingStabilizer.Strength.OFF ->
+                                        job.includeHud && job.strength != RecordingStabilizer.Strength.OFF && job.phase == 0 ->
                                             LanguageStore.tr(context, "Video klar: HUD inbränd; stabilisering kunde inte appliceras")
                                         job.includeHud -> LanguageStore.tr(context, "Video klar: GPS, hastighet och G-kraft är inbrända")
                                         stabilizationApplied -> LanguageStore.tr(context, "Stabiliserad video sparad")
                                         else -> LanguageStore.tr(context, "Video exporterad; stabilisering kunde inte appliceras")
                                     }
+                                    val pipIncluded = saved != null && job.pipUri != null &&
+                                        job.strategy != PipLogic.PipStrategy.NO_PIP
                                     val pipNote = when {
                                         saved == null -> ""
-                                        job.pipFailureReason != null ->
-                                            " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", job.pipFailureReason)
-                                        job.pipUri != null ->
+                                        pipIncluded ->
                                             " · " + LanguageStore.tr(context, "Bild-i-bild ingår")
+                                        job.pipUri != null && job.firstReason != null ->
+                                            " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", job.firstReason)
                                         else -> ""
                                     }
-                                    main.post { finish(job, saved, doneMessage + pipNote) }
+                                    val status = statusFor(job, saved != null, pipIncluded)
+                                    main.post { finish(job, saved, doneMessage + pipNote, pipIncluded, status) }
                                 }
                             }
                             override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                                temp.delete()
-                                // PiP-fel får aldrig ge en film med bara
-                                // fronten eller ingen HUD-kopia: kör om
-                                // samma jobb en gång utan PiP (v10.44).
                                 val reason = PipLogic.failureReason(
                                     exportException.errorCode,
                                     exportException.message,
                                     exportException.cause?.javaClass?.name,
                                 )
-                                Log.e("SpeedCamPip", "PiP-export misslyckades: $reason", exportException)
-                                if (!retryWithoutPip(job, reason)) {
-                                    val base = LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar")
-                                    val note = if (job.pipFailureReason != null) " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", job.pipFailureReason) else ""
-                                    finish(job, null, base + note)
-                                }
+                                Log.e("SpeedCamPip", "Export ${job.strategy} fas ${job.phase} " +
+                                    "misslyckades: $reason", exportException)
+                                handleFailure(job, temp, reason, exportException.errorCode)
                             }
                         }).build()
                         if (composition != null) transformer!!.start(composition, temp.absolutePath) else transformer!!.start(edited, temp.absolutePath)
                     } catch (e: Exception) {
-                        temp.delete()
                         val reason = PipLogic.failureReason(null, e.message, e.javaClass.name)
-                        Log.e("SpeedCamPip", "PiP-export kunde inte starta: $reason", e)
-                        if (!retryWithoutPip(job, reason)) {
-                            val base = LanguageStore.tr(context, "Export kunde inte starta; originalet finns kvar")
-                            val note = if (job.pipFailureReason != null) " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", job.pipFailureReason) else ""
-                            finish(job, null, base + note)
-                        }
+                        Log.e("SpeedCamPip", "Export ${job.strategy} kunde inte starta: $reason", e)
+                        handleFailure(job, temp, reason, null)
                     }
                 }
             } catch (e: Exception) {
-                main.post { finish(job, null, LanguageStore.tr(context, "Videoanalys misslyckades; originalet finns kvar")) }
+                // Analys/probe-fel: gå vidare i strategikedjan (SIMPLE
+                // kör utan stabiliseringsanalys) i stället för att ge upp.
+                val reason = PipLogic.failureReason(null, e.message, e.javaClass.name)
+                Log.e("SpeedCamPip", "Exportförberedelse ${job.strategy} misslyckades: $reason", e)
+                main.post { handleFailure(job, temp, reason, null) }
             }
         }
     }
-    /**
-     * Kör om ett misslyckat PiP-jobb en gång utan PiP, först i kön.
-     * Returnerar false om jobbet redan saknar PiP eller redan körts
-     * om – då rapporteras felet som förut. Resultatscallbacken
-     * anropas först när omförsöket är klart.
-     */
-    private fun retryWithoutPip(job: Job, reason: String): Boolean {
-        if (job.pipUri == null || job.pipRetried) return false
-        queue.addFirst(job.copy(pipUri = null, pipRetried = true, pipFailureReason = reason))
-        transformer = null
-        running = false
-        next()
-        return true
-    }
 
     /**
-     * PiP-layout (v10.44): sekvens [PipLogic.BACK_SEQUENCE_INDEX] = bak
+     * Ett försök misslyckades: nästa strategi i kedjan, eller slut.
+     * TWO_PASS-andrapassets fel publicerar den kombinerade filmen
+     * utan HUD (NOHUD-tagg, ärligt meddelande) – en film med båda
+     * kamerorna är målet, originalen rörs aldrig här.
+     */
+    private fun handleFailure(job: Job, temp: File, reason: String, errorCode: Int?) {
+        if (job.phase == 1 && job.combinedTemp != null) {
+            temp.delete()
+            worker.execute {
+                val saved = runCatching {
+                    publish(job.combinedTemp, job.outputTag + "_NOHUD")
+                }.getOrNull()
+                job.combinedTemp.delete()
+                val message = if (saved != null)
+                    LanguageStore.tr(context, "Bild-i-bild ingår, men HUD kunde inte brännas in")
+                else LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar")
+                val status = PipLogic.ExportStatus(
+                    outcome = if (saved != null) PipLogic.PipOutcome.SUCCESS
+                        else PipLogic.PipOutcome.FAILED,
+                    reason = reason, errorCode = errorCode,
+                    timeMs = System.currentTimeMillis(),
+                    strategy = PipLogic.PipStrategy.TWO_PASS,
+                    back = job.backInfo, front = job.frontInfo)
+                main.post { finish(job, saved, message, saved != null, status) }
+            }
+            return
+        }
+        temp.delete()
+        val firstReason = job.firstReason ?: reason
+        val firstCode = job.firstErrorCode ?: errorCode
+        val lastPip = if (job.strategy != PipLogic.PipStrategy.NO_PIP) job.strategy
+            else job.lastPipStrategy
+        val next = PipLogic.nextStrategy(job.strategy, job.pipUri != null, job.includeHud)
+        if (next != null) {
+            queue.addFirst(job.copy(
+                strategy = next, firstReason = firstReason,
+                firstErrorCode = firstCode, lastPipStrategy = lastPip))
+            transformer = null
+            running = false
+            next()
+            return
+        }
+        val base = LanguageStore.tr(context, "Videoexporten misslyckades; originalet finns kvar")
+        val note = if (job.pipUri != null)
+            " · " + LanguageStore.trf(context, "Bild-i-bild misslyckades: %s", firstReason)
+            else ""
+        val status = PipLogic.ExportStatus(
+            outcome = PipLogic.PipOutcome.FAILED,
+            reason = withCompositor(job, firstReason), errorCode = firstCode,
+            timeMs = System.currentTimeMillis(),
+            strategy = lastPip ?: job.strategy,
+            back = job.backInfo, front = job.frontInfo)
+        finish(job, null, base + note, false, status)
+    }
+
+    /** Status för ett avslutat jobb; null när PiP inte var inblandad. */
+    private fun statusFor(job: Job, saved: Boolean, pipIncluded: Boolean): PipLogic.ExportStatus? {
+        if (job.pipUri == null) return null
+        return when {
+            pipIncluded -> PipLogic.ExportStatus(
+                outcome = PipLogic.PipOutcome.SUCCESS,
+                reason = job.firstReason?.let {
+                    "lyckades med ${job.strategy} efter: $it"
+                } ?: "",
+                errorCode = job.firstErrorCode,
+                timeMs = System.currentTimeMillis(),
+                strategy = job.strategy,
+                back = job.backInfo, front = job.frontInfo)
+            saved -> PipLogic.ExportStatus(
+                outcome = PipLogic.PipOutcome.FAILED,
+                reason = withCompositor(job, job.firstReason ?: "okänt fel"),
+                errorCode = job.firstErrorCode,
+                timeMs = System.currentTimeMillis(),
+                strategy = job.lastPipStrategy ?: job.strategy,
+                back = job.backInfo, front = job.frontInfo)
+            else -> PipLogic.ExportStatus(
+                outcome = PipLogic.PipOutcome.FAILED,
+                reason = withCompositor(job, job.firstReason ?: "exporten kunde inte sparas"),
+                errorCode = job.firstErrorCode,
+                timeMs = System.currentTimeMillis(),
+                strategy = job.lastPipStrategy ?: job.strategy,
+                back = job.backInfo, front = job.frontInfo)
+        }
+    }
+
+    private fun withCompositor(job: Job, reason: String): String =
+        job.compositorSizes?.let { "$reason [kompositor: $it]" } ?: reason
+
+    /** Läser mått/rotation/längd/mime ur en filmfil (arbetstråd). */
+    private fun probe(uri: Uri): PipLogic.InputInfo? = runCatching {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            fun meta(key: Int) = retriever.extractMetadata(key)
+            PipLogic.InputInfo(
+                width = meta(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0,
+                height = meta(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0,
+                rotationDeg = meta(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0,
+                durationMs = meta(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L,
+                mime = meta(MediaMetadataRetriever.METADATA_KEY_MIMETYPE) ?: "",
+            )
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }.getOrNull()
+
+    /**
+     * PiP-layout: sekvens [PipLogic.BACK_SEQUENCE_INDEX] = bak
      * (primär, full bild, skala 1), sekvens
      * [PipLogic.FRONT_SEQUENCE_INDEX] = front (overlay ~30 % bredd
      * uppe till höger med marginal, aspekt bevarad). Utdatastorleken
-     * är bakfilmens (inputSizes[0] – baken är första sekvensen).
-     * Skala/ankare räknas av [PipLogic.compositorGeometry] ur de
-     * verkliga inmatningsmåtten som getOutputSize får; anropas
-     * getOverlaySettings före det används en fast 30 %-fallback.
+     * är bakfilmens. De verkliga kompositörmåtten sparas i jobbet
+     * för statusraden (v10.47).
      */
-    private fun pipCompositorSettings(): VideoCompositorSettings =
+    private fun pipCompositorSettings(job: Job): VideoCompositorSettings =
         object : VideoCompositorSettings {
             private var backSize: Size? = null
             private var frontSize: Size? = null
@@ -230,6 +365,10 @@ class StabilizedVideoExporter(private val context: Context) {
             override fun getOutputSize(inputSizes: MutableList<Size>): Size {
                 backSize = inputSizes.getOrNull(PipLogic.BACK_SEQUENCE_INDEX)
                 frontSize = inputSizes.getOrNull(PipLogic.FRONT_SEQUENCE_INDEX)
+                job.compositorSizes =
+                    "bak ${backSize?.width}×${backSize?.height} " +
+                    "front ${frontSize?.width}×${frontSize?.height}"
+                Log.i("SpeedCamPip", "Kompositörmått: ${job.compositorSizes}")
                 return backSize ?: inputSizes.first()
             }
 
@@ -265,13 +404,14 @@ class StabilizedVideoExporter(private val context: Context) {
                 }
         }
 
-    private fun finish(job: Job, uri: Uri?, message: String) {
+    private fun finish(
+        job: Job, uri: Uri?, message: String, pipIncluded: Boolean,
+        status: PipLogic.ExportStatus?,
+    ) {
         transformer = null; running = false
-        // pipIncluded sant bara när kompositionen verkligen kördes
-        // klart med fronten – aldrig vid fallback utan PiP.
-        val pipIncluded = uri != null && job.pipUri != null && !job.pipRetried
-        try { job.result(uri, message, pipIncluded) } finally { next() }
+        try { job.result(uri, message, pipIncluded, status) } finally { next() }
     }
+
     private fun publish(file: File, outputTag: String): Uri {
         check(file.length() > 0)
         val resolver = context.contentResolver
