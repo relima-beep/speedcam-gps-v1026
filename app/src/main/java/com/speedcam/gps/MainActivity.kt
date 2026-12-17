@@ -918,7 +918,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             addRow("👤", tr("Profiler"), activeProfile().name) { showProfiles() }
             addRow("🧭", tr("Startguide"), null) { startOnboarding() }
             addRow("⭐", "SpeedCam Pro",
-                if (isPro()) tr("SpeedCam Pro är aktivt ✓") else "89 kr/mån · 700 kr/år") { showProScreen() }
+                if (isPro()) tr("SpeedCam Pro är aktivt ✓") else "49 kr/mån · 399 kr/år") { showProScreen() }
         }
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#111319"))
@@ -2566,7 +2566,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun bufferMinutes(): Int = (bufferMs() / 60_000L).toInt()
 
     /**
-     * Pro-skärmen (v10.40): prenumeration 89 kr/månad eller 700 kr/år
+     * Pro-skärmen (v10.40): prenumeration 49 kr/månad eller 399 kr/år
      * (priser från Google Play när de finns, annars fallback-text),
      * villkor, återställ köp och hantera-länk. Testupplåsningen visas
      * bara i debug-build. Riktig betalning kräver Play-konto och

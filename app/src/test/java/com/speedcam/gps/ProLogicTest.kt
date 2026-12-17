@@ -200,12 +200,12 @@ class ProLogicTest {
         assertEquals("speedcam_pro", ProLogic.PRODUCT_ID)
         assertEquals("monthly", ProLogic.BillingPlan.MONTHLY.basePlanId)
         assertEquals("P1M", ProLogic.BillingPlan.MONTHLY.billingPeriod)
-        assertEquals(89, ProLogic.BillingPlan.MONTHLY.fallbackPriceSek)
+        assertEquals(49, ProLogic.BillingPlan.MONTHLY.fallbackPriceSek)
         assertEquals("yearly", ProLogic.BillingPlan.YEARLY.basePlanId)
         assertEquals("P1Y", ProLogic.BillingPlan.YEARLY.billingPeriod)
-        assertEquals(700, ProLogic.BillingPlan.YEARLY.fallbackPriceSek)
-        // Årsplanen sparar 89*12-700 = 368 kr.
-        assertEquals(368, ProLogic.YEARLY_SAVINGS_SEK)
+        assertEquals(399, ProLogic.BillingPlan.YEARLY.fallbackPriceSek)
+        // Årsplanen sparar 49*12-399 = 189 kr.
+        assertEquals(189, ProLogic.YEARLY_SAVINGS_SEK)
         assertEquals(
             ProLogic.BillingPlan.MONTHLY,
             ProLogic.BillingPlan.fromBasePlanId("monthly"),

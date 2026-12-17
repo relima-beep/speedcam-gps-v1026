@@ -30,10 +30,10 @@ object ProLogic {
     const val BASE_PLAN_YEARLY = "yearly"
 
     /** Fallback-priser (SEK) tills Play svarat med riktiga priser. */
-    const val MONTHLY_PRICE_SEK = 89
-    const val YEARLY_PRICE_SEK = 700
+    const val MONTHLY_PRICE_SEK = 49
+    const val YEARLY_PRICE_SEK = 399
 
-    /** Vad årsplanen sparar mot 12 månadsbetalningar: 89*12-700 = 368 kr. */
+    /** Vad årsplanen sparar mot 12 månadsbetalningar: 49*12-399 = 189 kr. */
     val YEARLY_SAVINGS_SEK: Int get() = MONTHLY_PRICE_SEK * 12 - YEARLY_PRICE_SEK
 
     /** Prenumerationsplanerna användaren kan välja mellan. */

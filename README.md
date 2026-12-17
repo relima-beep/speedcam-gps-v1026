@@ -84,8 +84,8 @@ Kod-namespace behålls som `com.speedcam.gps`)
   `Download/SpeedCamGPS/Bevis/<datum-tid>/` med film, HTML-rapport
   (GPS start/slut, max-/snittshastighet, G-kraftstopp, ruttbild,
   SHA-256-kontrollsumma) och telemetri-CSV, redo att dela. Pro är en
-  prenumeration via Google Play Billing: **89 kr/månad** (base plan
-  `monthly`) eller **700 kr/år** (base plan `yearly`, spara 368 kr),
+  prenumeration via Google Play Billing: **49 kr/månad** (base plan
+  `monthly`) eller **399 kr/år** (base plan `yearly`, spara 189 kr),
   produkt `speedcam_pro`. Riktig betalning kräver att
   prenumerationen skapas i Play Console – se `docs/PRO.md` och
   `docs/PLAY-CHECKLIST.md`. Testupplåsningen på Pro-skärmen finns

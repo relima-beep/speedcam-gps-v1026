@@ -16,8 +16,8 @@ import com.android.billingclient.api.QueryPurchasesParams
 
 /**
  * Google Play Billing för SpeedCam Pro (v10.40): prenumeration
- * [ProLogic.PRODUCT_ID] med base plans monthly (89 kr/månad) och
- * yearly (700 kr/år). Ersätter engångsköpet från v10.35.
+ * [ProLogic.PRODUCT_ID] med base plans monthly (49 kr/månad) och
+ * yearly (399 kr/år). Ersätter engångsköpet från v10.35.
  *
  * Prenumerationen verifieras mot Play vid varje start och resultatet
  * cachas lokalt, så Pro fungerar offline mellan verifieringarna.
@@ -55,11 +55,11 @@ class BillingManager(
 
     private var planOffers: Map<ProLogic.BillingPlan, PlanOffer> = emptyMap()
 
-    /** Senast kända månadspris från Play, t.ex. "89,00 kr". Null tills Play svarat. */
+    /** Senast kända månadspris från Play, t.ex. "49,00 kr". Null tills Play svarat. */
     val monthlyPrice: String?
         get() = planOffers[ProLogic.BillingPlan.MONTHLY]?.formattedPrice
 
-    /** Senast kända årspris från Play, t.ex. "700,00 kr". Null tills Play svarat. */
+    /** Senast kända årspris från Play, t.ex. "399,00 kr". Null tills Play svarat. */
     val yearlyPrice: String?
         get() = planOffers[ProLogic.BillingPlan.YEARLY]?.formattedPrice
 

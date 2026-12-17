@@ -1,12 +1,12 @@
 # SpeedCam Pro – prenumeration via Google Play (v10.40)
 
-SpeedCam Pro är en **prenumeration**: **89 kr/månad** eller
-**700 kr/år** (spara 368 kr med årsplan). Gratisnivån är upp till
+SpeedCam Pro är en **prenumeration**: **49 kr/månad** eller
+**399 kr/år** (spara 189 kr med årsplan). Gratisnivån är upp till
 1080p, en baklins (+ front) och buffert 2 minuter. Pro låser upp
 Max/4K, Alla linser, buffert 5 minuter och bevisklipp.
 
 Hela flödet finns i appen (Play Billing 7.1.1): Pro-skärm med båda
-priserna hämtade från Play (fallback-text 89/700 tills Play svarat),
+priserna hämtade från Play (fallback-text 49/399 tills Play svarat),
 köp per plan, återställ köp, hantera-länk till Google Play och
 lokal cache så Pro fungerar offline mellan verifieringarna.
 
@@ -24,9 +24,9 @@ Create subscription:
 |---|---|
 | Product ID | `speedcam_pro` (exakt, inbyggt i appen) |
 | Base plan 1 ID | `monthly` (exakt) |
-| Base plan 1 | Auto-renewing, 1 månad (P1M), **89 SEK** |
+| Base plan 1 | Auto-renewing, 1 månad (P1M), **49 SEK** |
 | Base plan 2 ID | `yearly` (exakt) |
-| Base plan 2 | Auto-renewing, 1 år (P1Y), **700 SEK** |
+| Base plan 2 | Auto-renewing, 1 år (P1Y), **399 SEK** |
 | Intro/proverjudanden | Inga i första versionen (appen utlovar ingen provperiod och väljer ordinarie base plan-pris) |
 | Grace period | Standard (appen behåller Pro under grace) |
 
@@ -47,8 +47,8 @@ uppladdningen.
 - Obekräftade köp bekräftas (acknowledge), annars återbetalar Play
   automatiskt.
 - Priserna på Pro-skärmen kommer från Play (återkommande prisfas
-  per base plan). Finns produkten inte än visas 89 kr/månad och
-  700 kr/år som fallback med notis att priset bekräftas i Play.
+  per base plan). Finns produkten inte än visas 49 kr/månad och
+  399 kr/år som fallback med notis att priset bekräftas i Play.
 - Planbyte och avslut sker i Google Play via "Hantera
   prenumeration"-knappen, inte i appen. Har användaren redan Pro
   säger köpknappen det i stället för att starta ett dubbelköp.
@@ -71,7 +71,7 @@ checklistan) – då är köpen gratis i testspåret.
 
 - Play tar en avgift på prenumerationsintäkter (vanligen 15 % för
   prenumeranter som behålls över 12 månader, annars 30 % – stäm av
-  aktuella villkor i Console). 89/700 kr är priset till kund före
+  aktuella villkor i Console). 49/399 kr är priset till kund före
   Plays avgift och moms-hantering.
 - Återbetalningar, uppsägningar och köp på andra enheter hanteras
   av Google Play, inte av appen.

@@ -1,7 +1,7 @@
 # Google Play-checklista för Oleg – steg för steg (v10.40)
 
 Appen är förberedd i koden: paketnamn `com.speedcamgps.app`,
-prenumeration `speedcam_pro` (monthly 89 kr / yearly 700 kr),
+prenumeration `speedcam_pro` (monthly 49 kr / yearly 399 kr),
 testupplåsning bara i debug. Resten nedan måste **du** göra själv –
 konto, nycklar och betalning kan Juno inte göra åt dig.
 
@@ -68,19 +68,19 @@ Create subscription**:
 2. Lägg till **base plan 1**:
    - Base plan ID: `monthly` (exakt)
    - Typ: Auto-renewing, period **1 månad (P1M)**
-   - Pris: **89 SEK** (sätt Sverige-priset; låt Play räkna om till
+   - Pris: **49 SEK** (sätt Sverige-priset; låt Play räkna om till
      andra länder eller sätt egna)
    - Grace period: behåll standard (appen behåller Pro under grace)
    - Aktivera base plan.
 3. Lägg till **base plan 2**:
    - Base plan ID: `yearly` (exakt)
    - Typ: Auto-renewing, period **1 år (P1Y)**
-   - Pris: **700 SEK**
+   - Pris: **399 SEK**
    - Aktivera.
 4. Skapa **inga** intro-/proverjudanden i första versionen – appen
    väljer ordinarie base plan-pris och utlovar ingen provperiod.
 5. Aktivera prenumerationen. Priserna i appen hämtas från Play;
-   fallback-texten 89/700 visas bara tills Play svarat.
+   fallback-texten 49/399 visas bara tills Play svarat.
 
 ## 4. Signeringsnyckel (keystore) – bara du
 

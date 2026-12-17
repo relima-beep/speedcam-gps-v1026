@@ -59,7 +59,7 @@ SPEEDCAM PRO (prenumeration)
   (kontrollsumman visar att filen är oförändrad – inget löfte om
   juridiskt bevisvärde)
 
-Pro kostar 89 kr/månad eller 700 kr/år (spara 368 kr med årsplan).
+Pro kostar 49 kr/månad eller 399 kr/år (spara 189 kr med årsplan).
 Prenumerationen förnyas automatiskt tills du avslutar den i Google
 Play; avsluta när som helst och behåll Pro till periodens slut.
 Priser kan variera per land och bekräftas i Google Play före köp.
@@ -106,7 +106,7 @@ SPEEDCAM PRO (subscription)
   clip (the checksum shows the file is unchanged – no promise of
   legal evidential value)
 
-Pro costs SEK 89/month or SEK 700/year (save SEK 368 with the
+Pro costs SEK 49/month or SEK 399/year (save SEK 189 with the
 yearly plan). The subscription renews automatically until cancelled
 in Google Play; cancel anytime and keep Pro until the period ends.
 Prices may vary by country and are confirmed in Google Play before
