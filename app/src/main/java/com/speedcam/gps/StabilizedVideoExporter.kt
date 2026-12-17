@@ -152,9 +152,11 @@ class StabilizedVideoExporter(private val context: Context) {
                     try {
                         val edited = EditedMediaItem.Builder(MediaItem.fromUri(backInputUri))
                             .setEffects(Effects(emptyList(), videoEffects)).build()
-                        // Bild-i-bild: bakfilmen sekvens 0 (primär, ljud+
-                        // video, styr utdatastorlek/längd), fronten
-                        // sekvens 1 med ljudet borttaget. Media3 1.6.1
+                        // Bild-i-bild: fronten sekvens 0 (primär, ritas
+                        // ÖVERST – Media3 1.6.1 DefaultVideoCompositor),
+                        // bakfilmen sekvens 1 (bakgrund, full bild,
+                        // ljud). Utdatastorleken sätts uttryckligen till
+                        // bakens mått i getOutputSize. Media3 1.6.1
                         // (verifierat mot källkoden): sekvenser byggs med
                         // EditedMediaItemSequence.Builder(List).build();
                         // dekodern roterar bildrutorna (VideoFrame-
@@ -179,9 +181,20 @@ class StabilizedVideoExporter(private val context: Context) {
                                 } else MediaItem.fromUri(pip)
                                 val frontItem = EditedMediaItem.Builder(frontMedia)
                                     .setRemoveAudio(true).build()
+                                // Primären (fronten) styr tidsstämplarna:
+                                // fyll ut med gap till bakens längd om
+                                // fronten är kortare, annars trunkeras
+                                // utdata. Gap-rutorna görs osynliga via
+                                // alpha 0 efter frontens slut.
+                                val frontSeqBuilder =
+                                    EditedMediaItemSequence.Builder(listOf(frontItem))
+                                val gapMs = PipLogic.frontGapAfterMs(
+                                    job.backInfo?.durationMs ?: 0L,
+                                    clipEndMs ?: (job.frontInfo?.durationMs ?: 0L))
+                                if (gapMs > 0L) frontSeqBuilder.addGap(gapMs * 1000L)
                                 Composition.Builder(
+                                    frontSeqBuilder.build(),
                                     EditedMediaItemSequence.Builder(listOf(edited)).build(),
-                                    EditedMediaItemSequence.Builder(listOf(frontItem)).build(),
                                 ).setVideoCompositorSettings(pipCompositorSettings(job))
                                     .setEffects(Effects(emptyList(),
                                         if (plan.hudInComposition) listOfNotNull(hudEffect)
@@ -247,6 +260,7 @@ class StabilizedVideoExporter(private val context: Context) {
                                         else -> LanguageStore.tr(context, "Video exporterad; stabilisering kunde inte appliceras")
                                     }
                                     val pipIncluded = saved != null && job.pipUri != null &&
+                                        job.pipUri != job.uri &&
                                         job.strategy != PipLogic.PipStrategy.NO_PIP
                                     val pipNote = when {
                                         saved == null -> ""
@@ -439,7 +453,11 @@ class StabilizedVideoExporter(private val context: Context) {
                         )
                     }
                     if (geometry != null) {
+                        val frontDurMs = job.frontInfo?.durationMs ?: 0L
+                        val pastFront = frontDurMs > 0L &&
+                            presentationTimeUs > frontDurMs * 1000L
                         StaticOverlaySettings.Builder()
+                            .setAlphaScale(if (pastFront) 0f else 1f)
                             .setScale(geometry.frontScaleX, geometry.frontScaleY)
                             .setOverlayFrameAnchor(0f, 0f)
                             .setBackgroundFrameAnchor(geometry.frontAnchorX, geometry.frontAnchorY)

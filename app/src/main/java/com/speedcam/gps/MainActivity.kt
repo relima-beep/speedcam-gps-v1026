@@ -788,9 +788,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (Build.VERSION.SDK_INT >= 33) permissions += Manifest.permission.POST_NOTIFICATIONS
         permissionLauncher.launch(permissions.toTypedArray())
         // Notisens SPARA/STOPPA (v10.43) går samma väg som knapparna.
-        RecordingService.saveHandler = { runOnUiThread { saveBufferEvent(incident = false) } }
-        RecordingService.stopHandler = {
-            runOnUiThread { if (sessionActive || recording != null) stopRecording(manualStop = true) }
+        // Ny instans under pågående bakgrundsinspelning (v10.49):
+        // skriv inte över notishandlers som pekar på den gamla
+        // instansen som äger sessionen.
+        if (!sessionRunning) {
+            RecordingService.saveHandler = { runOnUiThread { saveBufferEvent(incident = false) } }
+            RecordingService.stopHandler = {
+                runOnUiThread { if (sessionActive || recording != null) stopRecording(manualStop = true) }
+            }
         }
         refreshGuardService()
         // Verifiera Pro-köp mot Google Play (cachen gäller offline).
@@ -1849,6 +1854,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     /** Håller foreground service igång så länge inspelning eller vakt pågår. */
     private fun refreshGuardService() {
+        // Annan instans äger en pågående session (v10.49): den här
+        // instansens tomma fält får inte stoppa tjänsten/sessionen.
+        if (sessionRunning && recording == null && !sessionActive &&
+            !parkingGuardActive && mainCamera == null) return
         sessionRunning = recording != null || sessionActive || parkingGuardActive
         when {
             recording != null || sessionActive ->
@@ -3011,6 +3020,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // Omfokusera på mitten vid inspelningsstart (stör inte tryckfokus).
         focusState.requestCenterRefocus(SystemClock.elapsedRealtime())
         applyFocusAction(focusState.tick(SystemClock.elapsedRealtime()))
+        // FGS startas vid REC-tryck, inte först vid Start-eventet
+        // (v10.49): annars kan startForegroundService blockeras om
+        // skärmen släcks direkt efter trycket.
+        RecordingService.start(this, tr("● Spelar in"))
         startSegment()
     }
 
@@ -3172,7 +3185,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         }
                         // Segmentbyte hann före frontfilens avslut: starta nästa frontsegment nu.
                         val nextState = currentSegmentState
-                        if (sessionActive && recording != null && nextState != null) {
+                        if (sessionActive && recording != null && nextState != null && nextState !== state) {
                             startFrontSegment(effectiveDigitalStrength(), nextState)
                         }
                     }
@@ -3217,7 +3230,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                 )
                             }
                             val nextState = currentSegmentState
-                            if (sessionActive && recording != null && nextState != null) {
+                            if (sessionActive && recording != null && nextState != null && nextState !== state) {
                                 startExtraSegments(effectiveDigitalStrength(), nextState)
                             }
                         }
@@ -3644,6 +3657,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             videoPrefs().getBoolean(SettingsLogic.KEY_USE_HEVC, SettingsLogic.DEFAULT_USE_HEVC)
         pendingExports++
         exportingSourceUris += sourceUri.toString()
+        // Frontoriginalet skyddas under hela PiP-exporten (v10.49):
+        // buffert-/looprensning får inte radera det ur kön.
+        pipUri?.let { exportingSourceUris += it.toString() }
         refreshGuardService()
         stabilizer.enqueue(
             sourceUri, stabilization, state.hudSamples.toList(), null, useHevc,
@@ -3656,6 +3672,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         ) { uri, message, pipIncluded, pipStatus ->
             pendingExports = (pendingExports - 1).coerceAtLeast(0)
             exportingSourceUris -= sourceUri.toString()
+            pipUri?.let { exportingSourceUris -= it.toString() }
             if (uri != null && isReadableNonEmpty(uri)) {
                 markHudExportFailed(sourceUri, failed = false)
                 // Incident kan ha låst originalet medan exporten pågick:
@@ -3686,16 +3703,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 // låsning och bevisklipp fungerar på den). Vid
                 // misslyckad PiP rörs originalen aldrig.
                 if (PipLogic.shouldDeleteOriginalsAfterPip(pipIncluded, true)) {
-                    runCatching { contentResolver.delete(sourceUri, null, null) }
-                    segmentStore.remove(sourceUri)
+                    // Indexposten tas bara bort om filen verkligen
+                    // raderades (v10.49), annars föräldralöst original.
+                    if (runCatching { contentResolver.delete(sourceUri, null, null) }
+                            .getOrDefault(0) > 0) segmentStore.remove(sourceUri)
                     pipUri?.let { front ->
-                        runCatching { contentResolver.delete(front, null, null) }
-                        segmentStore.remove(front)
+                        if (runCatching { contentResolver.delete(front, null, null) }
+                                .getOrDefault(0) > 0) segmentStore.remove(front)
                     }
                     lastVideoUri = uri
                 } else if (ExportLogic.shouldDeleteOriginal(keepOriginal, true, true)) {
-                    runCatching { contentResolver.delete(sourceUri, null, null) }
-                    segmentStore.remove(sourceUri)
+                    if (runCatching { contentResolver.delete(sourceUri, null, null) }
+                            .getOrDefault(0) > 0) segmentStore.remove(sourceUri)
                 }
                 val protected = deferredBufferExports.map { it.sourceUri.toString() }.toSet() +
                     exportingSourceUris + uri.toString()
@@ -4039,13 +4058,44 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val videoView = android.widget.VideoView(this)
         val controller = android.widget.MediaController(this).apply { setAnchorView(videoView) }
         videoView.setMediaController(controller)
+        // Centrerad i rätt aspekt (v10.49): tidigare MATCH_PARENT×330dp
+        // med standardgravity uppe/vänster – stående film hamnade i
+        // vänstra halvan med grå yta till höger. Nu svart bakgrund,
+        // gravity CENTER och storlek satt efter filmens visningsmått
+        // (rotation inräknad) så hela bilden syns, centrerad.
+        val metrics = resources.displayMetrics
+        val maxW = (metrics.widthPixels * 0.92f).toInt()
+        val maxH = (metrics.heightPixels * 0.72f).toInt()
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            addView(videoView, FrameLayout.LayoutParams(maxW, maxH).apply {
+                gravity = android.view.Gravity.CENTER
+            })
+        }
+        videoView.setOnPreparedListener { mp ->
+            val rotation = runCatching {
+                val r = android.media.MediaMetadataRetriever()
+                try {
+                    r.setDataSource(this, video.uri)
+                    r.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                    )?.toIntOrNull() ?: 0
+                } finally { runCatching { r.release() } }
+            }.getOrDefault(0)
+            val (w, h) = VideoDisplayLogic.fitSize(
+                mp.videoWidth, mp.videoHeight, rotation, maxW, maxH)
+            if (w > 0 && h > 0) {
+                videoView.layoutParams = FrameLayout.LayoutParams(w, h).apply {
+                    gravity = android.view.Gravity.CENTER
+                }
+            }
+            mp.start()
+        }
         videoView.setVideoURI(video.uri)
-        val frame = FrameLayout(this).apply { addView(videoView, FrameLayout.LayoutParams(-1, dp(330))) }
         val dialog = AlertDialog.Builder(this).setTitle(video.name).setView(frame)
             .setPositiveButton(tr("Stäng"), null).create()
         dialog.setOnDismissListener { videoView.stopPlayback() }
         dialog.show()
-        videoView.start()
     }
 
     /** Val för en film i listan: spela, bevisklipp (Pro) eller dela. */

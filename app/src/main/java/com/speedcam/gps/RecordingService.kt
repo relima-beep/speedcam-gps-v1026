@@ -56,13 +56,31 @@ class RecordingService : Service() {
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: LanguageStore.tr(this, "SpeedCam är aktiv")
         createChannel()
         val notification = buildNotification(text)
-        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-        if (Build.VERSION.SDK_INT >= 30) {
-            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        // Bara typer vars behörighet faktiskt beviljats (v10.49):
+        // nekad mikrofon/plats/kamera gjorde att startForeground
+        // aldrig lyckades och tjänsten kraschade efter ~5 s.
+        var types = 0
+        fun granted(perm: String) =
+            androidx.core.content.ContextCompat.checkSelfPermission(this, perm) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted(android.Manifest.permission.ACCESS_FINE_LOCATION) ||
+            granted(android.Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
         }
-        runCatching { startForeground(NOTIFICATION_ID, notification, types) }
-            .onFailure { runCatching { startForeground(NOTIFICATION_ID, notification) } }
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (granted(android.Manifest.permission.CAMERA)) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            if (granted(android.Manifest.permission.RECORD_AUDIO)) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+        }
+        if (types != 0) {
+            runCatching { startForeground(NOTIFICATION_ID, notification, types) }
+                .onFailure { runCatching { startForeground(NOTIFICATION_ID, notification) } }
+        } else {
+            runCatching { startForeground(NOTIFICATION_ID, notification) }
+        }
         return START_STICKY
     }
 

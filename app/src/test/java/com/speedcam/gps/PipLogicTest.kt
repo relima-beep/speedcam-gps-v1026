@@ -122,11 +122,61 @@ class PipLogicTest {
     // ---------- Kompositörgeometri (v10.44-pipfix) ----------
 
     @Test
-    fun `sekvensordning - baken ar primar sekvens 0, fronten overlay 1`() {
-        // Regression v10.43: fronten låg först och bakfilmen syntes
-        // inte alls i EDITED-filmen på telefonen.
-        assertEquals(0, PipLogic.BACK_SEQUENCE_INDEX)
-        assertEquals(1, PipLogic.FRONT_SEQUENCE_INDEX)
+    fun `sekvensordning - fronten overlay sekvens 0, baken bakgrund 1`() {
+        // Media3 1.6.1: första sekvensen är primär och ritas ÖVERST.
+        // v10.44-v10.48 hade baken först och den täckte fronten helt
+        // (exporten lyckades, ingen front syntes). Fronten ska vara
+        // overlay sekvens 0, baken bakgrund sekvens 1.
+        assertEquals(0, PipLogic.FRONT_SEQUENCE_INDEX)
+        assertEquals(1, PipLogic.BACK_SEQUENCE_INDEX)
+    }
+
+    @Test
+    fun `olegs fall - bak 1920x1080 rot90 front rot270 ger staende utdata med front uppe hoger`() {
+        val g = PipLogic.compositorGeometryFromEncoded(
+            1920, 1080, 90, 1920, 1080, 270)!!
+        // Utdata = bakens visningsmått stående.
+        assertEquals(1080, g.outputWidth)
+        assertEquals(1920, g.outputHeight)
+        // Frontens hörn innanför bilden, uppe till höger, ~30 % bredd.
+        assertEquals(324, g.rect.width)
+        assertEquals(576, g.rect.height)
+        assertEquals(g.rect.marginPx, g.rect.top)
+        assertEquals(1080 - g.rect.marginPx, g.rect.right)
+        assertTrue(g.rect.left > 1080 / 2)
+        assertTrue(g.rect.bottom < 1920 / 2)
+        assertEquals(0.30f, g.frontScaleX, 0.001f)
+        assertEquals(0.30f, g.frontScaleY, 0.001f)
+    }
+
+    @Test
+    fun `rotation 0 90 180 270 for bak och front`() {
+        for (backRot in listOf(0, 90, 180, 270)) {
+            for (frontRot in listOf(0, 90, 180, 270)) {
+                val g = PipLogic.compositorGeometryFromEncoded(
+                    1920, 1080, backRot, 1920, 1080, frontRot)!!
+                val backPortrait = backRot % 180 == 90
+                assertEquals(if (backPortrait) 1080 else 1920, g.outputWidth)
+                assertEquals(if (backPortrait) 1920 else 1080, g.outputHeight)
+                // Rutan alltid innanför utdata, uppe till höger.
+                assertTrue(g.rect.left >= 0 && g.rect.right <= g.outputWidth)
+                assertTrue(g.rect.top >= 0 && g.rect.bottom <= g.outputHeight)
+                assertEquals(g.outputWidth - g.rect.marginPx, g.rect.right)
+                assertEquals(g.rect.marginPx, g.rect.top)
+                // Frontaspekt efter rotation bevaras i rutan.
+                val frontPortrait = frontRot % 180 == 90
+                val aspect = g.rect.width.toDouble() / g.rect.height
+                assertEquals(if (frontPortrait) 9.0 / 16 else 16.0 / 9, aspect, 0.02)
+            }
+        }
+    }
+
+    @Test
+    fun `frontgap fyller primaren till bakens langd`() {
+        assertEquals(2_000L, PipLogic.frontGapAfterMs(27_000, 25_000))
+        assertEquals(0L, PipLogic.frontGapAfterMs(25_000, 25_000))
+        assertEquals(0L, PipLogic.frontGapAfterMs(25_000, 27_000))
+        assertEquals(0L, PipLogic.frontGapAfterMs(0, 25_000))
     }
 
     @Test

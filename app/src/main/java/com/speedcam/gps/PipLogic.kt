@@ -182,17 +182,50 @@ object PipLogic {
     // ---------- Kompositörgeometri (v10.44-pipfix) ----------
 
     /**
-     * Sekvensordning i Media3-kompositionen. Bakfilmen MÅSTE vara
-     * sekvens 0: den är kompositionens primära sekvens (ljud + video,
-     * styr utdatastorlek och längd). Frontfilmen är sekvens 1, en
-     * ljudlös video-overlay ovanpå. I v10.43 låg fronten först med
-     * borttaget ljud och baken som andra sekvens med de gamla
-     * listkonstruktörerna (båda deklarerade ljud+video) – på Olegs
-     * telefon blev resultatet en EDITED-film där bara frontkameran
-     * syntes och bakfilmen saknades helt.
+     * Sekvensordning i Media3-kompositionen (v10.49, verifierat mot
+     * Media3 1.6.1-källkoden DefaultVideoCompositor + Androids
+     * VideoCompositorSettings-guide): FÖRSTA sekvensen är primär och
+     * ritas ÖVERST ("the first registered source is on the very
+     * top"; guiden: "Use the first sequence as the overlay", andra
+     * sekvensen är bakgrund). Fronten MÅSTE därför vara sekvens 0
+     * (overlay-rutan) och bakfilmen sekvens 1 (bakgrund, full bild).
+     * v10.44–v10.48 hade baken först: baken ritades ovanpå fronten
+     * och täckte den helt – exporten "lyckades" men ingen front
+     * syntes i filmen (Olegs v10.48-test). v10.43 hade fronten först
+     * men utan skalning/ankare, så fronten täckte hela bilden.
+     * getOutputSize: inputSizes är ordnade efter inputId, alltså
+     * [front, bak]; utdatastorleken ska vara BAKENS mått (index 1),
+     * inte primärens. Primären styr dessutom tidsstämplarna, så
+     * frontsekvensen fylls ut med gap till bakens längd och görs
+     * osynlig (alpha 0) efter frontens slut.
      */
-    const val BACK_SEQUENCE_INDEX = 0
-    const val FRONT_SEQUENCE_INDEX = 1
+    const val FRONT_SEQUENCE_INDEX = 0
+    const val BACK_SEQUENCE_INDEX = 1
+
+    /** Visningsmått efter rotationsmetadata (90/270 byter bredd/höjd). */
+    fun displaySize(width: Int, height: Int, rotationDeg: Int): Pair<Int, Int> =
+        if (((rotationDeg % 360) + 360) % 360 % 180 == 90) height to width else width to height
+
+    /**
+     * Kompositörgeometri ur kodade mått + rotation (t.ex. bak
+     * 1920×1080 rot 90 = stående 1080×1920). Media3:s dekoder
+     * roterar bildrutorna (applyDecoderRotation), så kompositörens
+     * inputSizes är redan visningsmått; den här varianten finns för
+     * geometriberäkning/test utifrån filmetadata.
+     */
+    fun compositorGeometryFromEncoded(
+        backWidth: Int, backHeight: Int, backRotationDeg: Int,
+        frontWidth: Int, frontHeight: Int, frontRotationDeg: Int,
+    ): CompositorGeometry? {
+        val (bw, bh) = displaySize(backWidth, backHeight, backRotationDeg)
+        val (fw, fh) = displaySize(frontWidth, frontHeight, frontRotationDeg)
+        return compositorGeometry(bw, bh, fw, fh)
+    }
+
+    /** Gap efter fronten så primärsekvensen når bakens längd (ms). */
+    fun frontGapAfterMs(backDurationMs: Long, frontClippedDurationMs: Long): Long =
+        if (backDurationMs > 0L && frontClippedDurationMs in 1 until backDurationMs)
+            backDurationMs - frontClippedDurationMs else 0L
 
     /** PiP-rutans bredd som andel av bakfilmens bredd i exporten. */
     const val EXPORT_WIDTH_FRACTION = 0.30
