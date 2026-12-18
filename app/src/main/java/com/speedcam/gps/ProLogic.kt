@@ -107,6 +107,7 @@ object ProLogic {
         ALL_LENSES("Alla linser samtidigt"),
         LONG_BUFFER("Buffert 5 minuter"),
         EVIDENCE_PACKAGE("Bevisklipp"),
+        CLOUD_VAULT("Molnvalv"),
     }
 
     /**
@@ -206,6 +207,9 @@ object ProLogic {
     // ---- Bevisklipp ----
 
     fun evidenceLocked(isPro: Boolean): Boolean = !isPro
+
+    /** Molnvalvet (v10.51) kräver Pro, som bevisklippet det bygger på. */
+    fun cloudVaultLocked(isPro: Boolean): Boolean = !isPro
 
     /**
      * Sant när sparade inställningar ligger över gratisgränsen. Används

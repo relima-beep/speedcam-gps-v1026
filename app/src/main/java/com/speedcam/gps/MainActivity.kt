@@ -333,6 +333,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     /** Dubblettvakt (v10.42): bevisklipp byggs redan – dubbeltryck ger
      *  inte två paket (två filmkopior med samma namn i Videor-vyn). */
     private var evidencePackageInProgress = false
+    /** Molnvalvet (v10.51, Pro): bevisklipp till privat molnutrymme. */
+    private val cloudVault by lazy { CloudVault(this) }
+    private val cloudExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "speedcam-cloud").apply { isDaemon = true }
+    }
     /** Aktiviteten i förgrunden (v10.47): felpopup visas direkt eller köas. */
     private var activityResumed = false
     private var errorPopupShowing = false
@@ -912,6 +917,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             addRow("🎞", tr("Senaste filmerna"), null) { showRecentVideos() }
             addRow("📤", tr("Dela senaste video"), null) { shareLatestVideo() }
             addRow("🗺", tr("Resedagbok och GPX"), null) { showTripLog() }
+            addRow("☁", tr("Molnvalv (Pro)"),
+                when {
+                    !cloudVault.configured -> tr("Inte aktiverat ännu")
+                    !cloudVault.signedIn -> tr("Inte inloggad")
+                    cloudVault.enabled -> tr("På")
+                    else -> tr("Av")
+                }) { showCloudSettings() }
             addRow("📡", tr("Livestream-inställningar"), null) { showLiveSettings() }
             addView(section(tr("App")))
             addRow("🌐", tr("Språk"), LanguageStore.choice(this@MainActivity).nativeName) { showLanguageSettings() }
@@ -2602,7 +2614,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 tr("• Max-kvalitet (4K om telefonen klarar)") + "\n" +
                 tr("• Alla linser samtidigt (egna filer per lins)") + "\n" +
                 tr("• Buffert 5 minuter (gratis: 2 minuter)") + "\n" +
-                tr("• Bevisklipp: paket med film, rapport, rutt och SHA-256-kontrollsumma från ett låst klipp") + "\n\n" +
+                tr("• Bevisklipp: paket med film, rapport, rutt och SHA-256-kontrollsumma från ett låst klipp") + "\n" +
+                tr("• Molnvalv: bevisklipp laddas upp privat till molnet och kan återställas om telefonen försvinner") + "\n\n" +
                 tr("Gratis ingår som förut: upp till 1080p, en baklins + front, buffert 2 minuter, HUD-inbränning, fokus och fartkameror.") + "\n\n" +
                 trf("SpeedCam Pro är en prenumeration: %s/månad eller %s/år.", monthlyText, yearlyText) +
                 (if (pricesFromPlay) "" else " " + tr("(Priserna bekräftas i Google Play innan köp.)")) +
@@ -2927,6 +2940,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // Felpopup som köades i bakgrunden/släckt skärm (v10.47)
         // visas nu när användaren är tillbaka i appen.
         showPendingErrorPopup()
+        // Molnvalvet (v10.51): försök köade uppladdningar och städa
+        // utgångna klipp när appen är i förgrunden och nät finns.
+        processCloudQueue()
     }
 
     override fun onPause() {
@@ -3567,6 +3583,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             title = tr("⚠ Bild-i-bild misslyckades")
             message = pipStatusDetail(status) + "\n\n" +
                 tr("Originalen finns kvar – ingen film har raderats.")
+        } else if (encoded.startsWith("CLOUD|")) {
+            title = tr("⚠ Molnuppladdningen misslyckades")
+            message = encoded.removePrefix("CLOUD|") + "\n\n" +
+                tr("Klippet finns kvar på telefonen – inget har raderats.")
         } else {
             title = tr("⚠ Exporten misslyckades")
             message = encoded.removePrefix("EXPORT|") + "\n\n" +
@@ -3917,6 +3937,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // Miniatyrbild bredvid varje film: original, exporter, segment,
         // låsta incidentsegment, frontvideo och automatiska inspelningar.
         val lockedUris = segmentStore.records().filter { it.locked }.map { it.uri }.toSet()
+        val cloudStatusByName = cloudVault.statusByFileName()
         val pipMarks = segmentStore.records().associate { it.uri to it.pipMark }
         // HUD-status per original (v10.34): pågående export, väntande
         // buffertsegment och misslyckad export märks ärligt i listan.
@@ -3964,6 +3985,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val badge = VideoLabelLogic.badge(
                 video.name, video.uri.toString() in lockedUris, hudState,
                 pipMarks[video.uri.toString()] ?: PipLogic.PipMark.UNKNOWN) { tr(it) }
+            // Molnstatus per klipp (v10.51): ☁ uppladdat/väntar/fel.
+            val cloudBadge = CloudLogic.badgeKey(cloudStatusByName[video.name])
+                ?.let { tr(it) }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -3990,7 +4014,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 maxLines = 2
             })
             texts.addView(TextView(this).apply {
-                text = listOfNotNull("$date  •  $minutes:$seconds", badge).joinToString("  •  ")
+                text = listOfNotNull("$date  •  $minutes:$seconds", badge, cloudBadge)
+                    .joinToString("  •  ")
                 setTextColor(0xFFB8BDC7.toInt())
                 textSize = 12f
             })
@@ -4105,13 +4130,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             !locked -> tr("Skapa bevisklipp (kräver låst klipp 🔒)")
             else -> tr("Skapa bevisklipp")
         }
-        val options = arrayOf(tr("Spela upp"), evidenceLabel, tr("Dela film"))
+        val cloudItem = cloudVault.statusByFileName()[video.name]
+        val cloudLabel = when (cloudItem?.status) {
+            CloudLogic.CloudStatus.UPLOADED -> tr("Ta bort från molnvalvet")
+            CloudLogic.CloudStatus.QUEUED, CloudLogic.CloudStatus.UPLOADING ->
+                tr("☁ väntar på uppladdning")
+            else -> tr("Ladda upp till molnvalvet (Pro)")
+        }
+        val options = arrayOf(tr("Spela upp"), evidenceLabel, cloudLabel, tr("Dela film"))
         AlertDialog.Builder(this).setTitle(video.name)
             .setItems(options) { _, index ->
                 when (index) {
                     0 -> playVideoInsideApp(video)
                     1 -> createEvidencePackage(video, locked)
-                    2 -> shareVideo(video.uri)
+                    2 -> cloudActionForVideo(video, locked, cloudItem)
+                    3 -> shareVideo(video.uri)
                 }
             }
             .setNegativeButton(tr("Stäng"), null)
@@ -4164,6 +4197,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             runOnUiThread {
                 evidencePackageInProgress = false
                 result.onSuccess { uris ->
+                    // Molnvalvet (v10.51): bevisklippet (film + rapport
+                    // + telemetri) köas automatiskt om molnet är på.
+                    enqueueEvidenceToCloud(uris)
                     AlertDialog.Builder(this)
                         .setTitle(tr("Bevisklipp klart ✓"))
                         .setMessage(
@@ -4569,6 +4605,340 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun voiceControlEnabled(): Boolean =
         videoPrefs().getBoolean("voice_control", false)
+
+
+    // ---------- Molnvalvet (v10.51, Pro) ----------
+
+    /**
+     * Kör uppladdningskön i bakgrunden om molnet är på, Pro aktivt,
+     * inloggat och nätverket tillåter det. Slutgiltiga fel ger popup
+     * med orsak (Olegs önskemål); retention städas samtidigt.
+     * Utan konfigurerad server/inloggning händer ingenting.
+     */
+    private fun processCloudQueue() {
+        if (!cloudVault.enabled || !cloudVault.configured || !cloudVault.signedIn) return
+        val pro = isPro()
+        cloudExecutor.execute {
+            runCatching { cloudVault.purgeExpired() }
+            val failures = runCatching { cloudVault.processQueue(pro) }
+                .getOrDefault(emptyList())
+            failures.forEach { item ->
+                runOnUiThread {
+                    queueErrorPopup("CLOUD|" + trf(
+                        "%s kunde inte laddas upp till molnvalvet. Orsak: %s",
+                        item.fileName, item.lastError ?: tr("okänt fel")))
+                }
+            }
+        }
+    }
+
+    /** Köar ett färdigt bevisklipp (film/rapport/telemetri) till molnet. */
+    private fun enqueueEvidenceToCloud(uris: List<android.net.Uri>) {
+        if (!cloudVault.enabled || !cloudVault.configured ||
+            !cloudVault.signedIn || !isPro()) return
+        cloudExecutor.execute {
+            uris.forEach { uri ->
+                val mime = contentResolver.getType(uri) ?: when {
+                    uri.toString().endsWith(".html") -> "text/html"
+                    uri.toString().endsWith(".csv") -> "text/csv"
+                    else -> "video/mp4"
+                }
+                runCatching { cloudVault.enqueue(uri, mime) }
+            }
+            processCloudQueue()
+        }
+    }
+
+    /** Molnåtgärd för en film i listan: ladda upp eller ta bort ur molnet. */
+    private fun cloudActionForVideo(
+        video: RecentVideo, locked: Boolean, cloudItem: CloudLogic.QueueItem?,
+    ) {
+        if (cloudItem?.status == CloudLogic.CloudStatus.UPLOADED) {
+            AlertDialog.Builder(this)
+                .setTitle(tr("Ta bort från molnvalvet"))
+                .setMessage(tr("Klippet raderas ur molnet. Filen på telefonen rörs inte."))
+                .setNegativeButton(tr("Avbryt"), null)
+                .setPositiveButton(tr("Ta bort")) { _, _ ->
+                    cloudExecutor.execute {
+                        val result = runCatching {
+                            cloudVault.deleteClip(cloudItem.objectPath)
+                        }
+                        runOnUiThread {
+                            Toast.makeText(this,
+                                if (result.isSuccess) tr("Borttaget ur molnvalvet ✓")
+                                else trf("Kunde inte ta bort: %s",
+                                    result.exceptionOrNull()?.message ?: tr("okänt fel")),
+                                Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                .show()
+            return
+        }
+        if (!isPro()) {
+            Toast.makeText(this, tr("Molnvalvet kräver SpeedCam Pro 🔒"),
+                Toast.LENGTH_LONG).show()
+            showProScreen()
+            return
+        }
+        if (!locked) {
+            Toast.makeText(this,
+                tr("Bara låsta klipp 🔒 laddas upp till molnvalvet"),
+                Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!cloudVault.configured || !cloudVault.signedIn || !cloudVault.enabled) {
+            showCloudSettings()
+            return
+        }
+        cloudExecutor.execute {
+            val item = runCatching { cloudVault.enqueue(video.uri, "video/mp4") }
+                .getOrNull()
+            runOnUiThread {
+                Toast.makeText(this,
+                    if (item != null) tr("☁ väntar på uppladdning")
+                    else tr("Filen kan inte läsas på telefonen"),
+                    Toast.LENGTH_SHORT).show()
+            }
+            processCloudQueue()
+        }
+    }
+
+    /**
+     * Molnvalvets inställningar: på/av, Wi-Fi endast, inloggning,
+     * återställning, radering och avancerad serverkonfig (URL +
+     * anon-nyckel tills de byggs in). Av som standard; utan server
+     * och inloggning lämnar ingenting telefonen.
+     */
+    private fun showCloudSettings() {
+        if (!isPro()) {
+            Toast.makeText(this, tr("Molnvalvet kräver SpeedCam Pro 🔒"),
+                Toast.LENGTH_LONG).show()
+            showProScreen()
+            return
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), dp(4))
+        }
+        fun note(text: String) = TextView(this).apply {
+            this.text = text; textSize = 13f
+            setTextColor(Color.DKGRAY); setPadding(0, dp(8), 0, 0)
+        }
+        fun field(hint: String, value: String, password: Boolean = false) =
+            EditText(this).apply {
+                this.hint = hint; setText(value); textSize = 15f
+                if (password) inputType =
+                    android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+        val status = note(when {
+            !cloudVault.configured -> tr("Molnvalvet är inte aktiverat ännu – servern kopplas in snart.")
+            cloudVault.signedIn -> trf("Inloggad som %s", cloudVault.userEmail ?: "")
+            else -> tr("Inte inloggad")
+        })
+        val enableCheck = android.widget.CheckBox(this).apply {
+            text = tr("Ladda upp låsta bevisklipp automatiskt")
+            isChecked = cloudVault.enabled; textSize = 16f
+        }
+        val wifiCheck = android.widget.CheckBox(this).apply {
+            text = tr("Bara via Wi-Fi")
+            isChecked = cloudVault.wifiOnly; textSize = 16f
+        }
+        val emailField = field(tr("E-post"), cloudVault.userEmail ?: "")
+        val passwordField = field(tr("Lösenord"), "", password = true)
+        val serverField = field(tr("Server-URL (avancerat)"), cloudVault.serverUrl)
+        val keyField = field(tr("Anon-nyckel (avancerat)"), cloudVault.anonKey)
+        layout.addView(status)
+        layout.addView(enableCheck)
+        layout.addView(wifiCheck)
+        layout.addView(note(tr("Bevisklipp (film, rapport och telemetri) sparas privat i molnet i 90 dagar och kan återställas om telefonen försvinner. Ingenting laddas upp förrän du slår på det och loggar in.")))
+        if (!cloudVault.signedIn) {
+            layout.addView(emailField)
+            layout.addView(passwordField)
+        }
+        layout.addView(serverField)
+        layout.addView(keyField)
+        val scroll = ScrollView(this).apply { addView(layout) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(tr("Molnvalv (Pro)"))
+            .setView(scroll)
+            .setNegativeButton(tr("Stäng"), null)
+        if (cloudVault.signedIn) {
+            dialog.setNeutralButton(tr("Logga ut")) { _, _ ->
+                cloudExecutor.execute { cloudVault.signOut() }
+                Toast.makeText(this, tr("Utloggad"), Toast.LENGTH_SHORT).show()
+            }
+            dialog.setPositiveButton(tr("Mina molnklipp")) { _, _ ->
+                cloudVault.enabled = enableCheck.isChecked
+                cloudVault.wifiOnly = wifiCheck.isChecked
+                showCloudClips()
+            }
+        } else {
+            dialog.setNeutralButton(tr("Skapa konto")) { _, _ ->
+                cloudVault.serverUrl = serverField.text.toString()
+                cloudVault.anonKey = keyField.text.toString()
+                cloudAuth(emailField.text.toString(),
+                    passwordField.text.toString(), signUp = true)
+            }
+            dialog.setPositiveButton(tr("Logga in")) { _, _ ->
+                cloudVault.serverUrl = serverField.text.toString()
+                cloudVault.anonKey = keyField.text.toString()
+                cloudAuth(emailField.text.toString(),
+                    passwordField.text.toString(), signUp = false)
+            }
+        }
+        dialog.setOnDismissListener {
+            cloudVault.enabled = enableCheck.isChecked
+            cloudVault.wifiOnly = wifiCheck.isChecked
+            if (serverField.text.isNotBlank()) {
+                cloudVault.serverUrl = serverField.text.toString()
+            }
+            if (keyField.text.isNotBlank()) {
+                cloudVault.anonKey = keyField.text.toString()
+            }
+            processCloudQueue()
+        }
+        dialog.show()
+    }
+
+    private fun cloudAuth(email: String, password: String, signUp: Boolean) {
+        if (!CloudLogic.isValidEmail(email) || password.length < 6) {
+            Toast.makeText(this,
+                tr("Ange en giltig e-post och ett lösenord på minst 6 tecken"),
+                Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!cloudVault.configured) {
+            Toast.makeText(this,
+                tr("Molnvalvet är inte aktiverat ännu – servern kopplas in snart."),
+                Toast.LENGTH_LONG).show()
+            return
+        }
+        cloudExecutor.execute {
+            val result = runCatching {
+                if (signUp) {
+                    if (cloudVault.signUp(email, password)) "in"
+                    else "confirm"
+                } else {
+                    cloudVault.signIn(email, password); "in"
+                }
+            }
+            runOnUiThread {
+                result.onSuccess { state ->
+                    Toast.makeText(this,
+                        if (state == "confirm")
+                            tr("Konto skapat – bekräfta via mejlet och logga sedan in")
+                        else trf("Inloggad som %s", cloudVault.userEmail ?: email),
+                        Toast.LENGTH_LONG).show()
+                    if (state == "in") {
+                        cloudVault.enabled = true
+                        processCloudQueue()
+                    }
+                }.onFailure { error ->
+                    queueErrorPopup("CLOUD|" + trf("Inloggningen misslyckades. Orsak: %s",
+                        error.message ?: tr("okänt fel")))
+                }
+            }
+        }
+    }
+
+    /** Lista över molnklipp: återställ (ladda ner) eller radera allt. */
+    private fun showCloudClips() {
+        cloudExecutor.execute {
+            val result = runCatching { cloudVault.listCloudClips() }
+            runOnUiThread {
+                result.onFailure { error ->
+                    queueErrorPopup("CLOUD|" + trf(
+                        "Kunde inte hämta molnklippen. Orsak: %s",
+                        error.message ?: tr("okänt fel")))
+                }.onSuccess { clips ->
+                    if (clips.isEmpty()) {
+                        AlertDialog.Builder(this)
+                            .setTitle(tr("Mina molnklipp"))
+                            .setMessage(tr("Inga klipp i molnvalvet ännu."))
+                            .setPositiveButton(tr("Stäng"), null)
+                            .setNeutralButton(tr("Radera mitt konto och all molndata")) { _, _ ->
+                                confirmDeleteCloudAccount()
+                            }
+                            .show()
+                        return@onSuccess
+                    }
+                    val labels = clips.map { meta ->
+                        val name = meta.optString("file_name")
+                        val uploaded = meta.optLong("uploaded_at_ms")
+                        val date = java.text.SimpleDateFormat(
+                            "d MMM, HH:mm", Locale.getDefault())
+                            .format(java.util.Date(uploaded))
+                        "☁ $name\n$date"
+                    }.toTypedArray()
+                    AlertDialog.Builder(this)
+                        .setTitle(tr("Mina molnklipp"))
+                        .setItems(labels) { _, index ->
+                            restoreCloudClip(clips[index])
+                        }
+                        .setNegativeButton(tr("Stäng"), null)
+                        .setNeutralButton(tr("Radera mitt konto och all molndata")) { _, _ ->
+                            confirmDeleteCloudAccount()
+                        }
+                        .show()
+                }
+            }
+        }
+    }
+
+    /** Laddar ner ett molnklipp till Download/SpeedCamGPS/Molnvalv. */
+    private fun restoreCloudClip(meta: org.json.JSONObject) {
+        val name = meta.optString("file_name").ifBlank { "bevis.mp4" }
+        Toast.makeText(this, tr("Laddar ner från molnvalvet…"),
+            Toast.LENGTH_SHORT).show()
+        cloudExecutor.execute {
+            val result = runCatching {
+                val dir = java.io.File(
+                    android.os.Environment.getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS),
+                    "SpeedCamGPS/Molnvalv")
+                val target = java.io.File(dir, name)
+                cloudVault.downloadClip(meta, target)
+                target
+            }
+            runOnUiThread {
+                result.onSuccess {
+                    Toast.makeText(this,
+                        tr("Återställt till Download/SpeedCamGPS/Molnvalv ✓"),
+                        Toast.LENGTH_LONG).show()
+                }.onFailure { error ->
+                    queueErrorPopup("CLOUD|" + trf(
+                        "Nedladdningen misslyckades. Orsak: %s",
+                        error.message ?: tr("okänt fel")))
+                }
+            }
+        }
+    }
+
+    /** GDPR: radera konto + all molndata efter tydlig bekräftelse. */
+    private fun confirmDeleteCloudAccount() {
+        AlertDialog.Builder(this)
+            .setTitle(tr("Radera mitt konto och all molndata"))
+            .setMessage(tr("Alla klipp i molnvalvet och ditt konto raderas permanent. Filerna på telefonen rörs inte. Det går inte att ångra."))
+            .setNegativeButton(tr("Avbryt"), null)
+            .setPositiveButton(tr("Radera allt")) { _, _ ->
+                cloudExecutor.execute {
+                    val result = runCatching { cloudVault.deleteAllCloudData() }
+                    runOnUiThread {
+                        result.onSuccess {
+                            Toast.makeText(this,
+                                tr("Konto och molndata raderade ✓"),
+                                Toast.LENGTH_LONG).show()
+                        }.onFailure { error ->
+                            queueErrorPopup("CLOUD|" +
+                                (error.message ?: tr("okänt fel")))
+                        }
+                    }
+                }
+            }
+            .show()
+    }
 
     private fun showVoiceSettings() {
         val prefs = videoPrefs()

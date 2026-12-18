@@ -3,7 +3,7 @@
 > **Till Oleg före publicering:** den här texten måste ligga på en
 > publik URL (t.ex. GitHub Pages eller egen webbplats) och URL:en
 > anges i Play Console. Fyll i kontakt-e-post och datum nedan.
-> Texten beskriver appen så som den fungerar i v10.40 – ändras
+> Texten beskriver appen så som den fungerar i v10.51 – ändras
 > dataflödena måste policyn uppdateras.
 
 **Gäller från:** [FYLL I DATUM]
@@ -13,9 +13,18 @@
 ## Sammanfattning
 
 SpeedCam GPS är en dashcam-app. Video, ljud, GPS-spår och
-inställningar sparas **lokalt på din telefon**. Appen har inga
-användarkonton, ingen reklam, ingen analys-/spårningsprogramvara
-(analytics) och ingen egen server som tar emot dina inspelningar.
+inställningar sparas **lokalt på din telefon**. Appen har ingen
+reklam och ingen analys-/spårningsprogramvara (analytics).
+
+**Molnvalvet (Pro, valfritt och av som standard):** om du aktivt
+slår på molnvalvet och skapar ett konto laddas dina låsta
+bevisklipp (film, rapport och telemetri, inklusive GPS-data i
+rapporten) upp till ett privat molnutrymme hos Supabase (EU-region)
+som bara ditt konto kan nå. Klippen sparas i 90 dagar och raderas
+sedan automatiskt. Du kan när som helst ta bort enskilda klipp
+eller radera hela kontot och all molndata i appen
+(Inställningar → Molnvalv). Utan påslaget molnvalv och inloggning
+laddas ingenting upp.
 
 Det enda som lämnar telefonen automatiskt är positionsfrågor till
 OpenStreetMap/Overpass för vägminikarta, hastighetsgräns och
@@ -58,17 +67,23 @@ du köper SpeedCam Pro.
   bevisklipp via Androids delningsmeny skickas filen till den app
   du väljer. Det sker bara på ditt initiativ.
 
-Ingen annan data lämnar telefonen. Inspelningar, ljud, GPS-spår och
-sensorvärden laddas inte upp till utvecklaren.
+- **Molnvalvet (endast om du slår på det, Pro):** e-postadress för
+  kontot samt de bevisklipp du låser (film med ljud, HTML-rapport
+  med GPS/hastighet/G-kraft och telemetri-CSV) skickas över HTTPS
+  till Supabase och lagras privat per konto i 90 dagar. Lösenordet
+  hanteras av Supabase Auth och sparas aldrig i appen i klartext.
+
+Ingen annan data lämnar telefonen.
 
 ## Lagring och radering
 
-Allt ligger på din telefon. Radera filmer i appen eller i
-`Movies/SpeedCamGPS`, telemetri/bevis i `Download/SpeedCamGPS`, och
-avinstallera appen för att ta bort inställningar. Eftersom
-utvecklaren inte lagrar dina data på någon server finns inget konto
-eller serverdata att begära radering av. Prenumerationen hanteras
-och avslutas i Google Play.
+Lokalt: radera filmer i appen eller i `Movies/SpeedCamGPS`,
+telemetri/bevis i `Download/SpeedCamGPS`, och avinstallera appen för
+att ta bort inställningar. Molnvalvet: klipp raderas automatiskt
+efter 90 dagar; du kan ta bort enskilda klipp eller radera konto
+och all molndata direkt i appen (Inställningar → Molnvalv →
+Radera mitt konto och all molndata). Prenumerationen hanteras och
+avslutas i Google Play.
 
 ## Barn
 
@@ -87,9 +102,18 @@ Appen riktar sig inte till barn.
 
 SpeedCam GPS is a dashcam app. Video, audio, GPS tracks and settings
 are stored **locally on your phone** (`Movies/SpeedCamGPS` and
-`Download/SpeedCamGPS`). The app has no user accounts, no ads, no
-analytics/tracking SDKs and no developer server receiving your
-recordings.
+`Download/SpeedCamGPS`). The app has no ads and no
+analytics/tracking SDKs.
+
+**Cloud vault (Pro, optional and off by default):** if you actively
+turn on the cloud vault and create an account, your locked evidence
+clips (video, report and telemetry, including GPS data in the
+report) are uploaded to a private cloud space at Supabase (EU
+region) that only your account can access. Clips are kept for 90
+days and then deleted automatically. You can delete individual
+clips or your whole account and all cloud data in the app
+(Settings → Cloud vault) at any time. Without the cloud vault
+turned on and signed in, nothing is uploaded.
 
 - **Camera/microphone:** recording, when you record or enable
   auto-start/parking guard.
@@ -112,8 +136,16 @@ handled by Google Play; the app only receives purchase status and
 caches it locally. (3) Files you explicitly share via Android's
 share sheet go to the app you choose.
 
+(4) Cloud vault (only if you turn it on, Pro): your account email
+and the evidence clips you lock (video with audio, HTML report with
+GPS/speed/G-force and telemetry CSV) are sent over HTTPS to
+Supabase and stored privately per account for 90 days. Passwords
+are handled by Supabase Auth and never stored in the app in plain
+text.
+
 Nothing else leaves the phone. Delete recordings/telemetry on the
-device and uninstall to remove settings; the developer stores none
-of your data, so there is no account/server data to delete. Manage
-or cancel the subscription in Google Play. The app is not directed
-at children. Changes will be posted here with a new date.
+device and uninstall to remove settings. Cloud clips are deleted
+automatically after 90 days; you can delete individual clips or
+your account and all cloud data in the app. Manage or cancel the
+subscription in Google Play. The app is not directed at children.
+Changes will be posted here with a new date.

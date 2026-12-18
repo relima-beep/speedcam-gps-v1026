@@ -3,7 +3,7 @@
 SpeedCam Pro är en **prenumeration**: **49 kr/månad** eller
 **399 kr/år** (spara 189 kr med årsplan). Gratisnivån är upp till
 1080p, en baklins (+ front) och buffert 2 minuter. Pro låser upp
-Max/4K, Alla linser, buffert 5 minuter och bevisklipp.
+Max/4K, Alla linser, buffert 5 minuter, bevisklipp och molnvalv (v10.51, se docs/CLOUD.md).
 
 Hela flödet finns i appen (Play Billing 7.1.1): Pro-skärm med båda
 priserna hämtade från Play (fallback-text 49/399 tills Play svarat),

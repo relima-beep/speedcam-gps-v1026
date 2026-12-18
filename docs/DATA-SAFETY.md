@@ -1,8 +1,8 @@
-# Data safety-formuläret – svar grundade i koden (v10.40)
+# Data safety-formuläret – svar grundade i koden (v10.51)
 
 > Play definierar "samlas in" (collected) som att data skickas från
 > enheten, och "delas" (shared) som att den lämnas till tredje part.
-> Svaren nedan utgår från kodgenomgång av v10.40. Play Consoles
+> Svaren nedan utgår från kodgenomgång av v10.51 (inklusive molnvalvet). Play Consoles
 > formulär ändras ibland – stäm av mot de exakta frågorna när du
 > fyller i, och svara aldrig "ingen data" rakt av: position skickas
 > faktiskt till Overpass.
@@ -13,10 +13,12 @@
   nedan).
 - **Krypteras data under överföring?** Ja – Overpass-anropen går
   över HTTPS, `usesCleartextTraffic=false`.
-- **Kan användare begära radering?** Det finns inget konto och
-  ingen serverdata hos utvecklaren; data raderas på enheten
-  (filmer/telemetri/avinstallation). Ange kontakt-e-post för frågor.
-  Prenumeration hanteras i Google Play.
+- **Kan användare begära radering?** Ja. Molnvalvets konto och all
+  molndata raderas i appen (Inställningar → Molnvalv → Radera mitt
+  konto och all molndata); enskilda klipp kan tas bort, och klipp
+  raderas automatiskt efter 90 dagar. Lokal data raderas på enheten.
+  Ange även kontakt-e-post och en webbsida för raderingsbegäran om
+  Play kräver det (konto finns i appen).
 - **Följer appen Play Families-policy?** Appen riktar sig inte till
   barn; målgrupp vuxna (18+ eller 13+ enligt vad du väljer i
   formuläret – välj inte barnåldrar).
@@ -43,11 +45,27 @@
   dem. Ärligt nej är säkrare än ett obevisat ja.
 
 ### Foton och video / Ljud (Photos and videos, Audio)
-- **Samlas in:** Nej. **Delas:** Nej.
-- Inspelningar sparas bara lokalt (`Movies/SpeedCamGPS`) och
-  lämnar enheten endast om användaren själv delar dem via
-  Androids delningsmeny. Det är användarinitierad delning, inte
-  insamling av appen.
+- **Samlas in:** Ja, **endast** om användaren slår på molnvalvet
+  (Pro, av som standard) och loggar in: låsta bevisklipp (film med
+  ljud) laddas upp till privat Supabase-lagring (EU), 90 dagars
+  retention, raderbart i appen. **Delas:** Nej (lagring hos
+  databehandlare Supabase för appens funktion, ingen försäljning/
+  delning till tredje part för deras egna ändamål).
+- Utan molnvalvet sparas inspelningar bara lokalt
+  (`Movies/SpeedCamGPS`) och lämnar enheten endast om användaren
+  själv delar dem via Androids delningsmeny.
+- **Obligatorisk/valfri:** Valfri – krävs bara för molnvalvet.
+
+### Personlig info – e-postadress (Email address)
+- **Samlas in:** Ja, endast för molnvalvets konto (Supabase Auth),
+  om användaren skapar konto. **Delas:** Nej.
+- **Varför:** kontohantering/appfunktionalitet. Raderas med kontot
+  i appen.
+
+### Plats i molnklipp
+- Bevisklippets rapport/telemetri innehåller GPS-spår; laddas
+  klippet upp till molnvalvet följer platsdata med (samma valfria
+  funktion som ovan).
 
 ### Filer och dokument / Appaktivitet / Enhets-ID:n
 - **Samlas in:** Nej. Telemetri-CSV och bevisklipp sparas lokalt
@@ -65,8 +83,11 @@
   Billing innan du skickar in – det här är den punkt där Googles
   egen hantering oftast missförstås.
 
-### Personuppgifter (namn, e-post, konto)
-- **Samlas in:** Nej. Inga konton, ingen inloggning i appen.
+### Övriga personuppgifter (namn m.m.)
+- **Samlas in:** Nej, utöver e-postadressen för molnvalvets konto
+  ovan. Inget namn eller annan profilinfo begärs, och inget konto
+  behövs för att spela in – konto finns bara för det valfria
+  molnvalvet (Pro, av som standard).
 
 ## Behörigheter (till deklarationer i Console)
 
@@ -77,7 +98,7 @@
 | ACCESS_FINE/COARSE_LOCATION | Hastighet, rutt, HUD, varningar. **Ingen bakgrundsplats.** |
 | FOREGROUND_SERVICE + _CAMERA/_MICROPHONE/_LOCATION | Synlig notis och processprioritet medan inspelning/vakt pågår, startas från förgrund av användaren |
 | POST_NOTIFICATIONS | Den synliga inspelningsnotisen |
-| INTERNET | Overpass-frågor + Play Billing |
+| INTERNET | Overpass-frågor, Play Billing och – endast om molnvalvet slås på – uppladdning till Supabase (EU) |
 
 Ingen `ACCESS_BACKGROUND_LOCATION`, inget exakt alarm, ingen
 overlay, inget batterioptimeringsundantag, ingen

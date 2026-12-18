@@ -10,7 +10,7 @@ android {
     // dess inställningar/data följer inte med.
     namespace = "com.speedcam.gps"
     compileSdk = 35
-    defaultConfig { applicationId = "com.speedcamgps.app"; minSdk = 29; targetSdk = 35; versionCode = 57; versionName = "10.50-pris"
+    defaultConfig { applicationId = "com.speedcamgps.app"; minSdk = 29; targetSdk = 35; versionCode = 58; versionName = "10.51-moln"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     // BuildConfig.DEBUG styr testupplåsningen: bara i debug-build,
     // aldrig i release/AAB (v10.40).
